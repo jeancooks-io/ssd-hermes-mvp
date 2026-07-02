@@ -38,3 +38,26 @@ class Setting(Base):
     id = Column(Integer, primary_key=True)
     key = Column(String, unique=True, nullable=False)
     value = Column(Text, nullable=True)
+
+class Asset(Base):
+    # ORM registration only, so init_db.py provisions this table.
+    # Columns mirror asset_repository.py's existing raw sqlite3 INSERT
+    # exactly (column names, order, and value types) so that write path
+    # continues to work unmodified against this schema.
+    __tablename__ = "assets"
+
+    id = Column(Integer, primary_key=True)
+    task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True)
+    storage_provider = Column(String, nullable=True)
+    image_path = Column(String, nullable=True)
+    metadata_path = Column(String, nullable=True)
+    mime_type = Column(String, nullable=True)
+    size_bytes = Column(Integer, nullable=True)
+    prompt = Column(Text, nullable=True)
+    negative_prompt = Column(Text, nullable=True)
+    model = Column(String, nullable=True)
+    metadata_json = Column(Text, nullable=True)
+    # Stored as a string because asset_repository.py supplies its own
+    # ISO-formatted timestamp string (from asset_storage.py) rather than
+    # relying on a DB-side default.
+    created_at = Column(String, nullable=True)
