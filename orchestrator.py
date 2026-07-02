@@ -1,6 +1,6 @@
 import json
 import time
-from bus import get_pending_events, mark_event_done
+from bus import get_pending_events, mark_event_done, publish_event
 from agents.research_agent import handle_research
 from agents.design_agent import handle_design
 from task_utils import update_task_status
@@ -61,6 +61,18 @@ def run_orchestrator():
                     print(
                         f"[Orchestrator] Asset created for task {event.task_id} "
                         f"(asset_id={asset_id}, path={result.image_path})"
+                    )
+
+                    publish_event(
+                        event_type="asset.created",
+                        source_agent="orchestrator",
+                        payload={
+                            "asset_id": asset_id,
+                            "task_id": event.task_id,
+                            "image_path": result.image_path,
+                            "product_type": approved_design_payload["product_type"],
+                        },
+                        task_id=event.task_id,
                     )
 
                     update_task_status(event.task_id, "asset_created")
