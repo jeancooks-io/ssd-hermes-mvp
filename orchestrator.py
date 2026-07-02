@@ -1,0 +1,83 @@
+import json
+import time
+from bus import get_pending_events, mark_event_done
+from agents.research_agent import handle_research
+from agents.design_agent import handle_design
+from task_utils import update_task_status
+from approval_utils import create_approval
+from agents.asset_agent import generate_design_asset
+from asset_repository import insert_asset_record
+
+
+def run_orchestrator():
+    print("Orchestrator started...")
+    while True:
+        events = get_pending_events()
+
+        for event in events:
+            if event.event_type == "pipeline.start":
+                print(f"[Orchestrator] Handling pipeline.start for task {event.task_id}")
+                update_task_status(event.task_id, "running_research")
+                handle_research(event)
+                mark_event_done(event.id)
+
+            elif event.event_type == "research.completed":
+                print(f"[Orchestrator] Research completed for task {event.task_id}")
+                update_task_status(event.task_id, "running_design")
+                handle_design(event)
+                mark_event_done(event.id)
+
+            elif event.event_type == "design.completed":
+                print(f"[Orchestrator] Design completed for task {event.task_id}")
+                create_approval(event.task_id, "design")
+                update_task_status(event.task_id, "awaiting_design_approval")
+                mark_event_done(event.id)
+
+            elif event.event_type == "design.approved":
+                print(f"[Orchestrator] Design approved for task {event.task_id}")
+                update_task_status(event.task_id, "running_asset_generation")
+
+                try:
+                    payload = json.loads(event.payload) if isinstance(event.payload, str) else event.payload
+
+                    approved_design_payload = {
+                        "product_type": payload.get("product_type", "tshirt"),
+                        "query": payload.get("query", ""),
+                        "selected_concept": payload.get("selected_concept", ""),
+                        "art_style": payload.get("art_style", ""),
+                        "style_notes": payload.get("style_notes", ""),
+                        "audience": payload.get("audience", ""),
+                        "design_prompt": payload.get("design_prompt", ""),
+                        "negative_prompt": payload.get("negative_prompt", ""),
+                    }
+
+                    result = generate_design_asset(
+                        task_id=event.task_id,
+                        approved_design_payload=approved_design_payload,
+                    )
+
+                    asset_id = insert_asset_record(result)
+
+                    print(
+                        f"[Orchestrator] Asset created for task {event.task_id} "
+                        f"(asset_id={asset_id}, path={result.image_path})"
+                    )
+
+                    update_task_status(event.task_id, "asset_created")
+                    mark_event_done(event.id)
+
+                except Exception as e:
+                    print(f"[Orchestrator] Asset generation failed for task {event.task_id}: {e}")
+                    update_task_status(event.task_id, "asset_generation_failed")
+                    mark_event_done(event.id)
+
+            elif event.event_type == "design.rejected":
+                print(f"[Orchestrator] Design rejected for task {event.task_id}")
+                update_task_status(event.task_id, "design_rejected")
+                mark_event_done(event.id)
+
+        time.sleep(2)
+
+
+if __name__ == "__main__":
+    run_orchestrator()

@@ -1,0 +1,30 @@
+# Secrets
+.env
+
+# Virtual environments
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+*.bak
+
+# OS / editor noise
+.DS_Store
+.vscode/
+
+# Logs
+*.log
+
+.databases
+db
+
+storage/generated_assets/
