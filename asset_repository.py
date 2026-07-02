@@ -2,11 +2,8 @@
 
 import json
 import sqlite3
-from pathlib import Path
 from agents.asset_agent import AssetGenerationResult
-
-
-DB_PATH = Path(__file__).resolve().parent / "shiftstudio.db"
+from config import SQLITE_DB_PATH as DB_PATH
 
 
 def insert_asset_record(result: AssetGenerationResult) -> int:

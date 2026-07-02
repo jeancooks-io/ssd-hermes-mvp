@@ -4,14 +4,11 @@ from __future__ import annotations
 
 import json
 import mimetypes
-import os
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
-
-ASSET_ROOT = Path(os.getenv("ASSET_ROOT", "./storage/generated_assets"))
+from config import ASSET_ROOT
 
 
 @dataclass
