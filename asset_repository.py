@@ -21,8 +21,8 @@ def insert_asset_record(result: AssetGenerationResult) -> int:
                 size_bytes,
                 prompt,
                 negative_prompt,
-                model_name,
-                extra_metadata_json,
+                model,
+                metadata_json,
                 created_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
