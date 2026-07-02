@@ -55,8 +55,8 @@ class Asset(Base):
     size_bytes = Column(Integer, nullable=True)
     prompt = Column(Text, nullable=True)
     negative_prompt = Column(Text, nullable=True)
-    model = Column(String, nullable=True)
-    metadata_json = Column(Text, nullable=True)
+    model_name = Column(String, nullable=True)
+    extra_metadata_json = Column(Text, nullable=True)
     # Stored as a string because asset_repository.py supplies its own
     # ISO-formatted timestamp string (from asset_storage.py) rather than
     # relying on a DB-side default.
