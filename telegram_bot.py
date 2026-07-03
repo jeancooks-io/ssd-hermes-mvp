@@ -203,10 +203,23 @@ async def approve_design(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"No pending design approval found for task {task_id}")
         return
 
+    task = get_task(task_id)
+    try:
+        task_payload = json.loads(task.payload) if task and task.payload else {}
+    except Exception:
+        task_payload = {}
+
+    product_type = task_payload.get("product_type")
+    if not product_type:
+        await update.message.reply_text(
+            f"Cannot approve design for task {task_id}: task payload is missing product_type."
+        )
+        return
+
     publish_event(
         event_type="design.approved",
         source_agent="telegram",
-        payload={"task_id": task_id, "approval_type": "design"},
+        payload={"task_id": task_id, "approval_type": "design", "product_type": product_type},
         task_id=task_id
     )
 
