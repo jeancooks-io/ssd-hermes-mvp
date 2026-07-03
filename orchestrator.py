@@ -40,8 +40,15 @@ def run_orchestrator():
                 try:
                     payload = json.loads(event.payload) if isinstance(event.payload, str) else event.payload
 
+                    product_type = payload.get("product_type")
+                    if not product_type:
+                        raise ValueError(
+                            f"design.approved event for task {event.task_id} "
+                            "is missing product_type — approval payload was not propagated correctly."
+                        )
+
                     approved_design_payload = {
-                        "product_type": payload.get("product_type", "tshirt"),
+                        "product_type": product_type,
                         "query": payload.get("query", ""),
                         "selected_concept": payload.get("selected_concept", ""),
                         "art_style": payload.get("art_style", ""),
