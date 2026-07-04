@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey
+from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey, Float
 from sqlalchemy.sql import func
 from db import Base
 
@@ -61,3 +61,19 @@ class Asset(Base):
     # ISO-formatted timestamp string (from asset_storage.py) rather than
     # relying on a DB-side default.
     created_at = Column(String, nullable=True)
+
+class ListingDraft(Base):
+    __tablename__ = "listing_drafts"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True)
+    asset_id = Column(Integer, nullable=True)
+    product_type = Column(String, nullable=False)
+    title = Column(Text, nullable=True)
+    tags_json = Column(Text, nullable=True)
+    description = Column(Text, nullable=True)
+    price = Column(Float, nullable=True)
+    mockup_notes = Column(Text, nullable=True)
+    status = Column(String, nullable=False, default="draft")
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

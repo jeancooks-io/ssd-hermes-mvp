@@ -6,12 +6,11 @@ from agents.design_agent import handle_design
 from task_utils import update_task_status
 from approval_utils import create_approval
 from agents.asset_agent import generate_design_asset
+from agents.etsy_agent import handle_listing_draft
 from asset_repository import insert_asset_record
 
 
-def run_orchestrator():
-    print("Orchestrator started...")
-    while True:
+def process_pending_events():
         events = get_pending_events()
 
         for event in events:
@@ -90,11 +89,57 @@ def run_orchestrator():
                     update_task_status(event.task_id, "asset_generation_failed")
                     mark_event_done(event.id)
 
+            elif event.event_type == "asset.created":
+                print(f"[Orchestrator] Asset created for task {event.task_id}")
+
+                payload = json.loads(event.payload) if isinstance(event.payload, str) else event.payload
+
+                task_id = payload.get("task_id")
+                asset_id = payload.get("asset_id")
+                image_path = payload.get("image_path")
+                product_type = payload.get("product_type")
+                if not product_type:
+                    raise ValueError(
+                        f"asset.created event for task {event.task_id} is missing product_type — "
+                        "cannot request a listing draft without it."
+                    )
+
+                publish_event(
+                    event_type="listing.draft.requested",
+                    source_agent="orchestrator",
+                    payload={
+                        "task_id": task_id,
+                        "asset_id": asset_id,
+                        "image_path": image_path,
+                        "product_type": product_type,
+                    },
+                    task_id=task_id,
+                )
+
+                update_task_status(event.task_id, "listing_draft_requested")
+                mark_event_done(event.id)
+
+            elif event.event_type == "listing.draft.requested":
+                print(f"[Orchestrator] Listing draft requested for task {event.task_id}")
+                update_task_status(event.task_id, "running_listing_draft")
+                handle_listing_draft(event)
+                mark_event_done(event.id)
+
+            elif event.event_type == "listing.draft.created":
+                print(f"[Orchestrator] Listing draft created for task {event.task_id}")
+                update_task_status(event.task_id, "listing_draft_created")
+                mark_event_done(event.id)
+
             elif event.event_type == "design.rejected":
                 print(f"[Orchestrator] Design rejected for task {event.task_id}")
                 update_task_status(event.task_id, "design_rejected")
                 mark_event_done(event.id)
 
+
+def run_orchestrator():
+    print("Orchestrator started...")
+    while True:
+        process_pending_events()
         time.sleep(2)
 
 
