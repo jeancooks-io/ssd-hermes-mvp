@@ -12,6 +12,31 @@ from db import SessionLocal
 from models import Event as EventModel
 
 
+def _latest_event_payload(task_id, event_type):
+    """Return the parsed payload of the most recent event of a type for a task.
+
+    Used to recover the full design brief / research brief at asset time, since
+    the design.approved approval payload only reliably carries product_type.
+    Returns {} if no such event exists.
+    """
+    db = SessionLocal()
+    try:
+        evt = (
+            db.query(EventModel)
+            .filter(
+                EventModel.task_id == task_id,
+                EventModel.event_type == event_type,
+            )
+            .order_by(EventModel.id.desc())
+            .first()
+        )
+        if not evt or not evt.payload:
+            return {}
+        return json.loads(evt.payload) if isinstance(evt.payload, str) else evt.payload
+    finally:
+        db.close()
+
+
 def process_pending_events():
         events = get_pending_events()
 
@@ -48,20 +73,37 @@ def process_pending_events():
                             "is missing product_type — approval payload was not propagated correctly."
                         )
 
+                    # The approval payload only reliably carries product_type
+                    # (see telegram_bot.approve_design). Recover the full design
+                    # brief (incl. color_palette + text_idea) and the research
+                    # brief from their source events so the asset generator has
+                    # the fields it needs, preferring the approval payload when set.
+                    design_brief = _latest_event_payload(event.task_id, "design.completed")
+                    research_payload = _latest_event_payload(event.task_id, "research.completed")
+
+                    def _field(name, default=""):
+                        val = payload.get(name)
+                        if val:
+                            return val
+                        return design_brief.get(name, default)
+
                     approved_design_payload = {
                         "product_type": product_type,
-                        "query": payload.get("query", ""),
-                        "selected_concept": payload.get("selected_concept", ""),
-                        "art_style": payload.get("art_style", ""),
-                        "style_notes": payload.get("style_notes", ""),
-                        "audience": payload.get("audience", ""),
-                        "design_prompt": payload.get("design_prompt", ""),
-                        "negative_prompt": payload.get("negative_prompt", ""),
+                        "query": _field("query"),
+                        "selected_concept": _field("selected_concept"),
+                        "art_style": _field("art_style"),
+                        "style_notes": _field("style_notes"),
+                        "audience": _field("audience"),
+                        "design_prompt": _field("design_prompt"),
+                        "negative_prompt": _field("negative_prompt"),
+                        "color_palette": _field("color_palette", []),
+                        "text_idea": _field("text_idea"),
                     }
 
                     result = generate_design_asset(
                         task_id=event.task_id,
                         approved_design_payload=approved_design_payload,
+                        research_payload=research_payload,
                     )
 
                     asset_id = insert_asset_record(result)
