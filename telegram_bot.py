@@ -11,6 +11,7 @@ from models import Task, Approval
 from bus import publish_event
 from approval_utils import approve_task, reject_task
 from task_utils import get_all_tasks, update_task_status, get_task, get_recent_tasks, get_active_tasks
+from listing_utils import get_latest_listing_draft_for_task
 
 load_dotenv()
 
@@ -252,6 +253,140 @@ async def reject_design(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Rejected design for task {task_id}")
 
 
+async def review_listing(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.id != AUTHORIZED_CHAT_ID:
+        return
+
+    if not context.args:
+        await update.message.reply_text("Usage: /review_listing <task_id>")
+        return
+
+    task_id = int(context.args[0])
+    db = SessionLocal()
+    try:
+        draft = get_latest_listing_draft_for_task(db, task_id)
+        if not draft:
+            await update.message.reply_text(f"No listing draft found for task {task_id}.")
+            return
+
+        # Fetch current listing_draft approval status
+        from models import Approval
+        approval = (
+            db.query(Approval)
+            .filter(
+                Approval.task_id == task_id,
+                Approval.approval_type == "listing_draft",
+            )
+            .order_by(Approval.id.desc())
+            .first()
+        )
+        approval_status = approval.status if approval else "none"
+
+        try:
+            tags = json.loads(draft.tags_json) if draft.tags_json else []
+            tags_display = ", ".join(tags)
+        except Exception:
+            tags_display = draft.tags_json or ""
+
+        lines = [
+            f"Draft #{draft.id} | Task {task_id}",
+            f"Product:     {draft.product_type}",
+            f"Title:       {draft.title}",
+            f"Price:       ${draft.price:.2f}",
+            f"Tags:        {tags_display}",
+            f"Description: {draft.description}",
+            f"Mockup:      {draft.mockup_notes or '-'}",
+            f"Approval:    {approval_status}",
+        ]
+        await update.message.reply_text("\n".join(lines))
+    finally:
+        db.close()
+
+
+async def approve_listing(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.id != AUTHORIZED_CHAT_ID:
+        return
+
+    if not context.args:
+        await update.message.reply_text("Usage: /approve_listing <task_id>")
+        return
+
+    task_id = int(context.args[0])
+
+    approved = approve_task(task_id, "listing_draft")
+    if not approved:
+        await update.message.reply_text(
+            f"No pending listing_draft approval found for task {task_id}."
+        )
+        return
+
+    task = get_task(task_id)
+    try:
+        task_payload = json.loads(task.payload) if task and task.payload else {}
+    except Exception:
+        task_payload = {}
+
+    product_type = task_payload.get("product_type", "")
+
+    mark_latest_event_done(task_id, "listing.draft.created")
+
+    publish_event(
+        event_type="listing.approved",
+        source_agent="telegram",
+        payload={
+            "task_id": task_id,
+            "approval_type": "listing_draft",
+            "product_type": product_type,
+        },
+        task_id=task_id,
+    )
+
+    await update.message.reply_text(
+        f"Listing draft approved for task {task_id}. Status will advance to listing_approved."
+    )
+
+
+async def reject_listing(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.id != AUTHORIZED_CHAT_ID:
+        return
+
+    if not context.args:
+        await update.message.reply_text("Usage: /reject_listing <task_id>")
+        return
+
+    task_id = int(context.args[0])
+
+    rejected = reject_task(task_id, "listing_draft")
+    if not rejected:
+        await update.message.reply_text(
+            f"No pending listing_draft approval found for task {task_id}."
+        )
+        return
+
+    task = get_task(task_id)
+    try:
+        task_payload = json.loads(task.payload) if task and task.payload else {}
+    except Exception:
+        task_payload = {}
+
+    product_type = task_payload.get("product_type", "")
+
+    publish_event(
+        event_type="listing.rejected",
+        source_agent="telegram",
+        payload={
+            "task_id": task_id,
+            "approval_type": "listing_draft",
+            "product_type": product_type,
+        },
+        task_id=task_id,
+    )
+
+    await update.message.reply_text(
+        f"Listing draft rejected for task {task_id}. A new draft will be generated automatically."
+    )
+
+
 def main():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
 
@@ -263,6 +398,9 @@ def main():
     app.add_handler(CommandHandler("approve_design", approve_design))
     app.add_handler(CommandHandler("reject_design", reject_design))
     app.add_handler(CommandHandler("pending_approvals", pending_approvals))
+    app.add_handler(CommandHandler("review_listing", review_listing))
+    app.add_handler(CommandHandler("approve_listing", approve_listing))
+    app.add_handler(CommandHandler("reject_listing", reject_listing))
 
     app.run_polling()
 
