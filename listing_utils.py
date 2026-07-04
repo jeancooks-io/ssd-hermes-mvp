@@ -30,3 +30,13 @@ def get_listing_drafts_for_task(db, task_id):
         .order_by(ListingDraft.id.asc())
         .all()
     )
+
+
+def get_latest_listing_draft_for_task(db, task_id):
+    """Return the most recently created ListingDraft for a task, or None."""
+    return (
+        db.query(ListingDraft)
+        .filter(ListingDraft.task_id == task_id)
+        .order_by(ListingDraft.id.desc())
+        .first()
+    )
