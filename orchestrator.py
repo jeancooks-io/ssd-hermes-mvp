@@ -8,6 +8,8 @@ from approval_utils import create_approval
 from agents.asset_agent import generate_design_asset
 from agents.etsy_agent import handle_listing_draft
 from asset_repository import insert_asset_record
+from db import SessionLocal
+from models import Event as EventModel
 
 
 def process_pending_events():
@@ -127,7 +129,59 @@ def process_pending_events():
 
             elif event.event_type == "listing.draft.created":
                 print(f"[Orchestrator] Listing draft created for task {event.task_id}")
-                update_task_status(event.task_id, "listing_draft_created")
+                create_approval(event.task_id, "listing_draft")
+                update_task_status(event.task_id, "awaiting_listing_approval")
+                mark_event_done(event.id)
+
+            elif event.event_type == "listing.approved":
+                print(f"[Orchestrator] Listing approved for task {event.task_id}")
+                update_task_status(event.task_id, "listing_approved")
+                mark_event_done(event.id)
+
+            elif event.event_type == "listing.rejected":
+                print(f"[Orchestrator] Listing rejected for task {event.task_id} — requesting new draft")
+                update_task_status(event.task_id, "listing_draft_rejected")
+
+                # Look up the latest asset.created event for this task to recover
+                # asset_id, image_path, and product_type for the regenerated draft request.
+                db = SessionLocal()
+                try:
+                    asset_event = (
+                        db.query(EventModel)
+                        .filter(
+                            EventModel.task_id == event.task_id,
+                            EventModel.event_type == "asset.created",
+                        )
+                        .order_by(EventModel.id.desc())
+                        .first()
+                    )
+                    if not asset_event or not asset_event.payload:
+                        raise ValueError(
+                            f"listing.rejected for task {event.task_id}: no asset.created event found — "
+                            "cannot regenerate listing draft without asset context."
+                        )
+                    asset_payload = json.loads(asset_event.payload) if isinstance(asset_event.payload, str) else asset_event.payload
+                finally:
+                    db.close()
+
+                regen_product_type = asset_payload.get("product_type")
+                if not regen_product_type:
+                    raise ValueError(
+                        f"listing.rejected for task {event.task_id}: asset.created payload is missing "
+                        "product_type — cannot regenerate listing draft."
+                    )
+
+                publish_event(
+                    event_type="listing.draft.requested",
+                    source_agent="orchestrator",
+                    payload={
+                        "task_id": event.task_id,
+                        "asset_id": asset_payload.get("asset_id"),
+                        "image_path": asset_payload.get("image_path"),
+                        "product_type": regen_product_type,
+                    },
+                    task_id=event.task_id,
+                )
                 mark_event_done(event.id)
 
             elif event.event_type == "design.rejected":
