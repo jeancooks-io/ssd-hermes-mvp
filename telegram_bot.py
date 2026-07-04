@@ -131,63 +131,6 @@ async def pending_approvals(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text("\n\n".join(lines))
 
-async def approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != AUTHORIZED_CHAT_ID:
-        return
-
-    if not context.args:
-        await update.message.reply_text("Usage: /approve <task_id>")
-        return
-
-    task_id = int(context.args[0])
-
-    approved = approve_task(task_id)
-
-    if not approved:
-        await update.message.reply_text(f"No pending approval found for task {task_id}")
-        return
-
-    mark_latest_event_done(task_id, "etsy.draft_ready")
-
-    publish_event(
-        event_type="etsy.publish_approved",
-        source_agent="telegram",
-        payload={"task_id": task_id},
-        task_id=task_id
-    )
-
-    await update.message.reply_text(f"Approved task {task_id}")
-
-async def publish(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != AUTHORIZED_CHAT_ID:
-        return
-
-    if not context.args:
-        await update.message.reply_text("Usage: /publish <task_id>")
-        return
-
-    task_id = int(context.args[0])
-    task = get_task(task_id)
-
-    if not task:
-        await update.message.reply_text(f"Task {task_id} not found")
-        return
-
-    if task.status != "ready_to_publish":
-        await update.message.reply_text(
-            f"Task {task_id} is not ready to publish. Current status: {task.status}"
-        )
-        return
-
-    publish_event(
-        event_type="etsy.publish_requested",
-        source_agent="telegram",
-        payload={"task_id": task_id},
-        task_id=task_id
-    )
-
-    await update.message.reply_text(f"Publish requested for task {task_id}")
-
 async def approve_design(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != AUTHORIZED_CHAT_ID:
         return
@@ -393,8 +336,6 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("pipeline", pipeline))
     app.add_handler(CommandHandler("status", status))
-    app.add_handler(CommandHandler("approve", approve))
-    app.add_handler(CommandHandler("publish", publish))
     app.add_handler(CommandHandler("approve_design", approve_design))
     app.add_handler(CommandHandler("reject_design", reject_design))
     app.add_handler(CommandHandler("pending_approvals", pending_approvals))
