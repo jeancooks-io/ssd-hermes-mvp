@@ -312,7 +312,7 @@ print(f"  Emitted design.approved for task {task_id}")
 # ─── STAGE 5: Asset generation ───────────────────────────────────────────────
 print()
 print("=" * 60)
-print("STAGE 5: Asset generation (stub placeholder)")
+print("STAGE 5: Asset generation (graphic-card-v1)")
 print("=" * 60)
 
 run_orch("design.approved → asset.created")
@@ -332,6 +332,25 @@ image_path = ac_payload.get("image_path", "")
 print(f"  asset_id   : {asset_id}")
 print(f"  image_path : {image_path}")
 print(f"  file exists: {Path(image_path).exists() if image_path else False}")
+
+# 6a. Verify asset is a real non-trivial image (not the old 1×1 stub)
+_asset_real = False
+_asset_size_bytes = 0
+_asset_dims = (0, 0)
+if image_path and Path(image_path).exists():
+    _asset_size_bytes = Path(image_path).stat().st_size
+    try:
+        from PIL import Image as _PILImage
+        with _PILImage.open(image_path) as _im:
+            _asset_dims = _im.size
+        _asset_real = _asset_size_bytes > 10_000 and _asset_dims[0] >= 200 and _asset_dims[1] >= 200
+    except Exception as _pil_err:
+        print(f"  [PIL check error: {_pil_err}]")
+check("6a. Asset file is real non-trivial image (>10KB, >=200px)",
+      _asset_real,
+      f"size={_asset_size_bytes:,}B  dims={_asset_dims}")
+print(f"  asset size  : {_asset_size_bytes:,} bytes")
+print(f"  asset dims  : {_asset_dims}")
 
 
 # ─── STAGE 6+7: Listing draft generation + approval gate ─────────────────────
@@ -637,6 +656,7 @@ CHECK_LABELS = {
     "4. Design completed with non-empty output":                      "4",
     "5. Design approval gate: approve_task returned True":            "5",
     "6. asset.created emitted":                                       "6",
+    "6a. Asset file is real non-trivial image (>10KB, >=200px)":       "6a",
     "7. listing.draft.created emitted":                               "7",
     "8. listing_draft approval row created (pending)":                "8",
     "9. /review_listing: latest draft has title/desc/tags/price/mockup": "9",
@@ -665,7 +685,7 @@ for name, val in results.items():
     print(f"  {sym}  [{short:>2}]  {name}" + (f"  →  {detail}" if detail else ""))
 
 print()
-print(f"  RESULT: {passed}/{total} of the 17 checks PASS")
+print(f"  RESULT: {passed}/{total} checks PASS")
 print()
 if passed == total:
     print("  Recommended next action: no changes needed.")
