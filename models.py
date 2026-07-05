@@ -77,3 +77,80 @@ class ListingDraft(Base):
     status = Column(String, nullable=False, default="draft")
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+# ── Demand-Validation tables ─────────────────────────────────────────────────
+
+class DemandSignal(Base):
+    """One scored validation record per demand-validation run.
+
+    Columns
+    -------
+    task_id             FK to tasks (nullable for standalone signal captures)
+    keyword             Primary search phrase evaluated
+    product_type        Product type from research output
+    niche               Niche / audience / angle
+    marketplace         Source marketplace or data origin label
+    opportunity_score   0-100 computed opportunity score
+    competition_score   0-100 computed competition score (lower = less competitive)
+    confidence_score    0-100 signal confidence (data quality indicator)
+    outcome             Validation decision:
+                          approved_for_design | rejected_low_demand |
+                          rejected_high_competition | rejected_weak_signal |
+                          rejected_insufficient_confidence
+    rationale           Free-text explanation of decision (inspectable, auditable)
+    risk_flags_json     JSON list of risk flag strings (e.g. ["high_competition"])
+    raw_metadata_json   Full raw LLM/signal payload for auditability
+    captured_at         ISO timestamp of this observation
+    """
+    __tablename__ = "demand_signals"
+
+    id = Column(Integer, primary_key=True)
+    task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True)
+    keyword = Column(String, nullable=False)
+    product_type = Column(String, nullable=False)
+    niche = Column(String, nullable=True)
+    marketplace = Column(String, nullable=True, default="etsy")
+    opportunity_score = Column(Float, nullable=True)
+    competition_score = Column(Float, nullable=True)
+    confidence_score = Column(Float, nullable=True)
+    outcome = Column(String, nullable=False)
+    rationale = Column(Text, nullable=True)
+    risk_flags_json = Column(Text, nullable=True)   # JSON list
+    raw_metadata_json = Column(Text, nullable=True)  # full snapshot for audit
+    captured_at = Column(String, nullable=False)     # ISO string
+
+
+class DemandRankSnapshot(Base):
+    """Time-series rank / signal observations for a keyword+product_type+niche key.
+
+    Each run appends a new row so Hermes can compare across time and detect
+    trend direction (rising / stable / declining / insufficient_history).
+
+    rank_proxy          Best available rank signal (lower is better).
+                        Label in rank_proxy_label explains what this number is
+                        (e.g. "estimated_search_volume_score", "llm_demand_score").
+    rank_proxy_label    Human-readable label for rank_proxy so trend analysis
+                        is self-documenting.
+    bestseller_flag     1 if a bestseller / strong-seller indicator was present.
+    price               Observed price if available.
+    review_count        Observed review count if available.
+    rating              Observed rating if available.
+    demand_signal_id    FK back to the demand_signals row for this run.
+    captured_at         ISO timestamp (same value as parent demand_signals row).
+    """
+    __tablename__ = "demand_rank_snapshots"
+
+    id = Column(Integer, primary_key=True)
+    keyword = Column(String, nullable=False)
+    product_type = Column(String, nullable=False)
+    niche = Column(String, nullable=True)
+    marketplace = Column(String, nullable=True, default="etsy")
+    rank_proxy = Column(Float, nullable=True)
+    rank_proxy_label = Column(String, nullable=True)
+    bestseller_flag = Column(Integer, nullable=True, default=0)  # 0/1
+    price = Column(Float, nullable=True)
+    review_count = Column(Integer, nullable=True)
+    rating = Column(Float, nullable=True)
+    demand_signal_id = Column(Integer, ForeignKey("demand_signals.id"), nullable=True)
+    captured_at = Column(String, nullable=False)  # ISO string
