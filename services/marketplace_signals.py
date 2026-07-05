@@ -77,6 +77,11 @@ SONAR_TIMEOUT    = int(os.getenv("SONAR_TIMEOUT", "30"))
 TRENDS_TIMEOUT   = int(os.getenv("TRENDS_TIMEOUT", "15"))
 TRENDS_INTER_REQUEST_DELAY = float(os.getenv("TRENDS_INTER_REQUEST_DELAY", "0.5"))
 
+# Minimum avg_interest_3m required for a Trends-only rank_proxy to be treated as
+# real marketplace evidence. Long-tail multi-word phrases often under-resolve in
+# Google Trends, producing low absolute values even for commercially active niches.
+TRENDS_MIN_REAL_INTEREST = int(os.environ.get("TRENDS_MIN_REAL_INTEREST", "20"))
+
 BING_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -250,14 +255,21 @@ class MarketplaceSignals:
         constant must not be blended in as if it were negative demand evidence.
         """
         label = self.rank_proxy_label or ""
-        return (
-            self.rank_proxy_value is not None
-            and label not in (
-                "etsy_index_no_results_weak_signal",
-                "no_real_signal_available",
-                "",
-            )
-        )
+        if self.rank_proxy_value is None or label in (
+            "etsy_index_no_results_weak_signal",
+            "no_real_signal_available",
+            "",
+        ):
+            return False
+
+        # Trends-only signal: only treat as real if avg interest clears the floor
+        if label.startswith("google_trends_") and (
+            self.trends is None
+            or self.trends.avg_interest_3m < TRENDS_MIN_REAL_INTEREST
+        ):
+            return False
+
+        return True
 
     # ── Backward-compat: Layer 1 used to be exposed as `.bing` ────────────────
     @property
