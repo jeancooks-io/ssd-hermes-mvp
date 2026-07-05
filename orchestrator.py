@@ -106,6 +106,13 @@ def process_pending_events():
                 mark_event_done(event.id)
 
             elif event.event_type == "design.completed":
+                if event.task_id is None:
+                    print(
+                        f"[Orchestrator] WARNING: design.completed event id={event.id} "
+                        "has task_id=None — skipping (stale/orphan event)."
+                    )
+                    mark_event_done(event.id)
+                    continue
                 print(f"[Orchestrator] Design completed for task {event.task_id}")
                 create_approval(event.task_id, "design")
                 update_task_status(event.task_id, "awaiting_design_approval")
@@ -222,6 +229,13 @@ def process_pending_events():
                 mark_event_done(event.id)
 
             elif event.event_type == "listing.draft.created":
+                if event.task_id is None:
+                    print(
+                        f"[Orchestrator] WARNING: listing.draft.created event id={event.id} "
+                        "has task_id=None — skipping (stale/orphan event)."
+                    )
+                    mark_event_done(event.id)
+                    continue
                 print(f"[Orchestrator] Listing draft created for task {event.task_id}")
                 create_approval(event.task_id, "listing_draft")
                 update_task_status(event.task_id, "awaiting_listing_approval")
