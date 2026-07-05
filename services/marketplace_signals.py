@@ -240,6 +240,25 @@ class MarketplaceSignals:
     # Whether any real external signals were successfully captured
     has_real_signals: bool = False
 
+    @property
+    def rank_proxy_is_real(self) -> bool:
+        """True only when rank_proxy reflects actual observed marketplace/trend data.
+
+        False for the fallback/placeholder constants (the 15.0 weak-signal and the
+        None no-signal case). The demand agent uses this to decide whether to blend
+        rank_proxy into opportunity or fall back to LLM-only scoring — a fallback
+        constant must not be blended in as if it were negative demand evidence.
+        """
+        label = self.rank_proxy_label or ""
+        return (
+            self.rank_proxy_value is not None
+            and label not in (
+                "etsy_index_no_results_weak_signal",
+                "no_real_signal_available",
+                "",
+            )
+        )
+
     # ── Backward-compat: Layer 1 used to be exposed as `.bing` ────────────────
     @property
     def bing(self) -> Optional[EtsyIndexSignals]:
@@ -393,11 +412,15 @@ def fetch_etsy_index_signals(keyword: str, product_type: str = "") -> EtsyIndexS
             desc  = item.findtext("description") or ""
             full  = f"{title} {desc}"
 
-            if "etsy.com" in link:
+            link_lc = link.lower()
+            # Bing sometimes ignores the site:etsy.com operator and returns
+            # generic competitor domains. Only links that actually point to
+            # etsy.com count as Etsy evidence — everything else is a competitor.
+            if "etsy.com" in link_lc:
                 sig.etsy_items_count += 1
-                if "/market/" in link:
+                if "/market/" in link_lc:
                     sig.etsy_market_pages += 1
-                if "/listing/" in link:
+                if "/listing/" in link_lc:
                     sig.etsy_listing_urls += 1
                 sig.etsy_snippets.append({
                     "title": title[:100],
@@ -530,11 +553,21 @@ def fetch_trend_signals(keyword: str, timeframe: str = "today 3-m") -> TrendSign
             "category": 0,
             "property": "",
         }
+        explore_params = {"hl": "en-US", "tz": "0", "req": json.dumps(explore_req)}
         explore = session.get(
             GOOGLE_TRENDS_EXPLORE_URL,
-            params={"hl": "en-US", "tz": "0", "req": json.dumps(explore_req)},
+            params=explore_params,
             timeout=TRENDS_TIMEOUT,
         )
+        # Trends throttles aggressively with 429. One short backoff + retry is
+        # usually enough to clear a transient throttle; we do not loop.
+        if explore.status_code == 429:
+            time.sleep(5)
+            explore = session.get(
+                GOOGLE_TRENDS_EXPLORE_URL,
+                params=explore_params,
+                timeout=TRENDS_TIMEOUT,
+            )
         sig.fetch_status = explore.status_code
         if explore.status_code != 200:
             sig.fetch_error = f"explore HTTP {explore.status_code}"
