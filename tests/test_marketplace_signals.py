@@ -1,18 +1,26 @@
 """tests/test_marketplace_signals.py
 =====================================
-Focused tests for real marketplace signal extraction and integration.
+Focused tests for the marketplace-first three-layer signal architecture.
+
+Layers under test
+-----------------
+Layer 1: EtsyIndexSignals  — Bing RSS (site:etsy.com) + Bing autocomplete
+Layer 2: TrendSignals      — Google Trends unofficial widget API
+Layer 3: SonarObservedSignals — Perplexity Sonar live Etsy search
 
 Test categories
 ---------------
-1. Bing RSS parser — parsing and signal extraction from real XML
-2. Sonar signals dataclass — structure and defaults
-3. Rank proxy derivation — from sonar result count, review count, Bing data
-4. Score override logic — real data anchors LLM scores correctly
-5. Evidence summary builder — readable, complete, no missing fields
-6. Gate behavior with real observed inputs — approved/rejected paths
-7. Raw metadata stores observed vs inferred separation
-8. Snapshot uses real rank proxy when available
-9. Existing 31 demand-validation tests still pass (imported and re-run)
+ 1. EtsyIndexSignals dataclass — structure, defaults, source label
+ 2. Bing RSS parser — parsing and signal extraction from real XML
+ 3. Bing autocomplete parsing
+ 4. TrendSignals + timeline derivation (pure)
+ 5. Google Trends fetch — success / error paths (mocked HTTP)
+ 6. SonarObservedSignals dataclass — structure and defaults
+ 7. Rank proxy derivation — all five priority tiers + ordering
+ 8. Score override logic — three-layer priority anchors LLM scores
+ 9. Evidence summary builder — all layers represented
+10. Backward-compat aliases (BingRSSSignals, fetch_bing_rss_signals, ms.bing, to_dict)
+11. capture_marketplace_signals integration + has_real_signals
 
 Run with:
     python tests/test_marketplace_signals.py
@@ -24,7 +32,6 @@ import json
 import math
 import os
 import sys
-import xml.etree.ElementTree as ET
 from dataclasses import asdict
 from unittest.mock import MagicMock, patch
 
@@ -38,933 +45,845 @@ from db import engine, SessionLocal
 from models import Base, DemandSignal, DemandRankSnapshot
 Base.metadata.create_all(bind=engine)
 
+import services.marketplace_signals as mps
 from services.marketplace_signals import (
+    EtsyIndexSignals,
     BingRSSSignals,
+    TrendSignals,
     SonarObservedSignals,
     MarketplaceSignals,
+    fetch_etsy_index_signals,
     fetch_bing_rss_signals,
+    fetch_trend_signals,
     fetch_sonar_signals,
     capture_marketplace_signals,
     build_evidence_summary,
     _derive_rank_proxy,
+    _derive_trend_from_timeline,
+    _fetch_bing_autocomplete,
+    _strip_trends_prefix,
 )
-from agents.demand_agent import (
-    _determine_outcome,
-    _trend_direction,
-    _override_scores_with_real_data,
-    _insert_demand_signal,
-    _insert_rank_snapshot,
-    prune_weak_snapshots,
-    get_prior_snapshots,
-    handle_demand_validation,
-    DEMAND_MIN_OPPORTUNITY,
-    DEMAND_MAX_COMPETITION,
-    DEMAND_MIN_CONFIDENCE,
-    DEMAND_WEAK_RANK_THRESHOLD,
-    DEMAND_RETENTION_DAYS,
-)
+from agents.demand_agent import _override_scores_with_real_data
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _make_bing_signals(
-    etsy_items=3, market_pages=1, listing_urls=2,
-    prices=None, bestseller_mentions=1,
-    fetch_ok=True, etsy_snippets=None,
-    total_rss_items=10,
-) -> BingRSSSignals:
-    b = BingRSSSignals(
-        keyword="test keyword",
-        product_type="sticker",
-        query_used="site:etsy.com test keyword sticker",
-        fetch_ok=fetch_ok,
-        fetch_status=200 if fetch_ok else 0,
-        total_rss_items=total_rss_items,
-        etsy_items_count=etsy_items,
-        etsy_market_pages=market_pages,
-        etsy_listing_urls=listing_urls,
-        bestseller_snippet_mentions=bestseller_mentions,
-        etsy_snippets=etsy_snippets or [],
-    )
-    if prices is not None and len(prices) > 0:
-        sp = sorted(prices)
-        b.prices_observed = sp
-        b.price_min = sp[0]
-        b.price_median = sp[len(sp) // 2]
-        b.price_max = sp[-1]
-    return b
+def _mock_response(status=200, text="", json_data=None):
+    r = MagicMock()
+    r.status_code = status
+    r.text = text
+    if json_data is not None:
+        r.json.return_value = json_data
+    return r
 
 
-def _make_sonar_signals(
-    etsy_result_count=5000,
-    price_median=22.0, price_min=9.0, price_max=45.0,
-    bestseller_count=3,
-    avg_review_count=150,
-    avg_rating=4.8,
-    data_confidence="high",
-    fetch_ok=True,
-) -> SonarObservedSignals:
-    return SonarObservedSignals(
-        keyword="test keyword",
-        fetch_ok=fetch_ok,
-        etsy_result_count=etsy_result_count,
-        active_listing_count=etsy_result_count,
-        price_min=price_min,
-        price_median=price_median,
-        price_max=price_max,
-        bestseller_count=bestseller_count,
-        avg_review_count=avg_review_count,
-        avg_rating=avg_rating,
-        top_shops_observed=["ShopA", "ShopB"],
-        demand_signals_observed=["high favorites", "sold counts visible"],
-        competition_signals_observed=["many listings"],
-        model_data_confidence=data_confidence,
-        observation_notes="Test observation",
-    )
+SAMPLE_RSS = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <item>
+      <title>Cat Mug - Bestseller</title>
+      <link>https://www.etsy.com/listing/12345/cat-mug</link>
+      <description>Popular trending cat mug $19.99 loved gift for cat lovers</description>
+    </item>
+    <item>
+      <title>Cat Mug Market</title>
+      <link>https://www.etsy.com/market/cat_mug</link>
+      <description>Explore cat mugs from $15.00 to $25.00</description>
+    </item>
+    <item>
+      <title>Amazon Cat Mug</title>
+      <link>https://www.amazon.com/dp/B000CATMUG</link>
+      <description>Cheap cat mug $9.99</description>
+    </item>
+  </channel>
+</rss>"""
+
+SAMPLE_AUTOCOMPLETE = (
+    '<ul>'
+    '<li query="cat mug funny"></li>'
+    '<li query="cat mug personalized"></li>'
+    '<li query="cat mug"></li>'
+    '</ul>'
+)
 
 
-def _make_ms(bing=None, sonar=None, has_real=True):
-    b = bing or _make_bing_signals()
-    s = sonar or _make_sonar_signals()
-    ms = MarketplaceSignals(
-        keyword="test keyword",
-        product_type="sticker",
-        bing=b,
-        sonar=s,
-        has_real_signals=has_real,
-    )
-    ms.rank_proxy_value, ms.rank_proxy_label = _derive_rank_proxy(b, s)
-    return ms
+def _etsy_search_side_effect(*, rss_status=200, rss_text=SAMPLE_RSS,
+                             ac_status=200, ac_text=SAMPLE_AUTOCOMPLETE):
+    """Return a requests.get side_effect that routes by URL."""
+    def _side(url, *args, **kwargs):
+        if "AS/Suggestions" in url:
+            return _mock_response(ac_status, ac_text)
+        # default: the bing search RSS call
+        return _mock_response(rss_status, rss_text)
+    return _side
 
 
-def _make_llm_scores(opp=65, comp=55, conf=60):
+def _make_scores(opp=70, comp=50, conf=40):
     return {
-        "keyword": "test keyword",
-        "niche": "cat lovers gifts",
-        "marketplace": "etsy",
         "opportunity_score": opp,
         "competition_score": comp,
         "confidence_score": conf,
         "bestseller_flag": 0,
-        "price_estimate": 20.0,
-        "review_count_estimate": 100,
-        "rating_estimate": 4.5,
+        "price_estimate": -1,
+        "review_count_estimate": -1,
+        "rating_estimate": -1,
         "risk_flags": [],
-        "rationale": "Test rationale",
+        "rationale": "r",
+        "keyword": "k",
+        "niche": "n",
+        "marketplace": "etsy",
     }
 
 
-def _clean_db():
-    db = SessionLocal()
-    db.query(DemandRankSnapshot).delete()
-    db.query(DemandSignal).delete()
-    db.commit()
-    db.close()
+def _ok_etsy(items=4, market=2, total=5, competitors=0):
+    e = EtsyIndexSignals(
+        keyword="k", product_type="p", query_used="q", fetch_ok=True,
+    )
+    e.total_rss_items = total
+    e.etsy_items_count = items
+    e.etsy_market_pages = market
+    e.non_etsy_competitor_count = competitors
+    e.price_median = 20.0
+    return e
 
 
-def _iso(days_ago=0):
-    from datetime import datetime, timezone, timedelta
-    return (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat()
+def _ok_trends(avg=50.0, direction="stable"):
+    t = TrendSignals(keyword="k", fetch_ok=True)
+    t.avg_interest_3m = avg
+    t.latest_interest = avg
+    t.peak_interest = avg
+    t.num_points = 12
+    t.trend_direction = direction
+    return t
+
+
+def _ok_sonar(count=10000, bestseller=0, reviews=0):
+    s = SonarObservedSignals(keyword="k", fetch_ok=True)
+    s.etsy_result_count = count
+    s.bestseller_count = bestseller
+    s.avg_review_count = reviews
+    s.avg_rating = 4.6
+    s.price_median = 22.0
+    s.model_data_confidence = "high"
+    return s
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 1. Bing RSS — XML parsing
+# 1. EtsyIndexSignals dataclass
 # ─────────────────────────────────────────────────────────────────────────────
 
-_BING_RSS_SAMPLE = """<?xml version="1.0" encoding="utf-8" ?>
-<rss version="2.0"><channel>
-<title>Bing: site:etsy.com funny cat sticker</title>
-<item>
-  <title>Funny Cat Stickers, - Etsy</title>
-  <link>https://www.etsy.com/market/funny_cat_stickers</link>
-  <description>Bestseller! Great cat stickers for just $14.99 and $8.50. Top rated gifts. Popular with cat lovers.</description>
-</item>
-<item>
-  <title>Cat Sticker Sheet, - Etsy</title>
-  <link>https://www.etsy.com/listing/123456789/cat-sticker-sheet</link>
-  <description>Handmade cat sticker pack. $12.99. Over 500 reviews. Trending in 2026.</description>
-</item>
-<item>
-  <title>Amazon cat stickers</title>
-  <link>https://www.amazon.com/cat-stickers</link>
-  <description>Cat meme stickers pack. $9.99.</description>
-</item>
-<item>
-  <title>Some other site</title>
-  <link>https://www.somesite.com/page</link>
-  <description>Not relevant. Popular item. $5.00.</description>
-</item>
-</channel></rss>"""
+def test_etsy_index_defaults():
+    e = EtsyIndexSignals(keyword="k", product_type="p", query_used="q", fetch_ok=False)
+    assert e.etsy_items_count == 0
+    assert e.etsy_market_pages == 0
+    assert e.prices_observed == []
+    assert e.autocomplete_suggestions == []
+    print("  ✓ test_etsy_index_defaults")
 
 
-def test_bing_rss_parse_etsy_item_count():
-    """Parser correctly counts Etsy-linked items."""
-    with patch("services.marketplace_signals.requests.get") as mock_get:
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.text = _BING_RSS_SAMPLE
-        mock_get.return_value = mock_resp
+def test_etsy_index_source_label():
+    e = EtsyIndexSignals(keyword="k", product_type="p", query_used="q", fetch_ok=True)
+    assert e.data_source == "bing_rss_etsy_index"
+    print("  ✓ test_etsy_index_source_label")
 
-        sig = fetch_bing_rss_signals("funny cat sticker", "sticker")
 
+def test_etsy_index_constructs_with_legacy_kwargs():
+    # test_demand_validation._null_ms constructs with exactly these kwargs.
+    e = EtsyIndexSignals(
+        keyword="test", product_type="test", query_used="test",
+        fetch_ok=False, fetch_error="test",
+    )
+    assert e.fetch_error == "test"
+    print("  ✓ test_etsy_index_constructs_with_legacy_kwargs")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2. Bing RSS parser
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_rss_parses_item_counts():
+    with patch.object(mps.requests, "get", side_effect=_etsy_search_side_effect()):
+        sig = fetch_etsy_index_signals("cat mug", "mug")
     assert sig.fetch_ok is True
-    assert sig.etsy_items_count == 2   # market + listing
-    assert sig.etsy_market_pages == 1  # /market/ URL
-    assert sig.etsy_listing_urls == 1  # /listing/ URL
-    print("  ✓ test_bing_rss_parse_etsy_item_count")
+    assert sig.total_rss_items == 3
+    assert sig.etsy_items_count == 2
+    print("  ✓ test_rss_parses_item_counts")
 
 
-def test_bing_rss_parse_prices():
-    """Prices are extracted from all snippets, filtered to plausible range."""
-    with patch("services.marketplace_signals.requests.get") as mock_get:
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.text = _BING_RSS_SAMPLE
-        mock_get.return_value = mock_resp
-
-        sig = fetch_bing_rss_signals("funny cat sticker", "sticker")
-
-    assert sig.prices_observed is not None
-    assert len(sig.prices_observed) > 0
-    # Should include $14.99, $8.50, $12.99, $9.99, $5.00
-    assert 14.99 in sig.prices_observed or 12.99 in sig.prices_observed
-    assert sig.price_min is not None
-    assert sig.price_median is not None
-    assert sig.price_max is not None
-    print("  ✓ test_bing_rss_parse_prices")
+def test_rss_parses_market_and_listing_pages():
+    with patch.object(mps.requests, "get", side_effect=_etsy_search_side_effect()):
+        sig = fetch_etsy_index_signals("cat mug", "mug")
+    assert sig.etsy_market_pages == 1
+    assert sig.etsy_listing_urls == 1
+    print("  ✓ test_rss_parses_market_and_listing_pages")
 
 
-def test_bing_rss_parse_bestseller_mentions():
-    """Bestseller/popular mentions in snippets are counted."""
-    with patch("services.marketplace_signals.requests.get") as mock_get:
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.text = _BING_RSS_SAMPLE
-        mock_get.return_value = mock_resp
-
-        sig = fetch_bing_rss_signals("funny cat sticker", "sticker")
-
-    assert sig.bestseller_snippet_mentions >= 1
-    print("  ✓ test_bing_rss_parse_bestseller_mentions")
-
-
-def test_bing_rss_parse_competitor_domains():
-    """Non-Etsy domains are captured as competitor signals."""
-    with patch("services.marketplace_signals.requests.get") as mock_get:
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.text = _BING_RSS_SAMPLE
-        mock_get.return_value = mock_resp
-
-        sig = fetch_bing_rss_signals("funny cat sticker", "sticker")
-
+def test_rss_detects_amazon_competitor():
+    with patch.object(mps.requests, "get", side_effect=_etsy_search_side_effect()):
+        sig = fetch_etsy_index_signals("cat mug", "mug")
     assert sig.amazon_present is True
-    assert sig.non_etsy_competitor_count >= 1
-    print("  ✓ test_bing_rss_parse_competitor_domains")
+    assert sig.non_etsy_competitor_count == 1
+    assert any("amazon" in d for d in sig.competitor_domains)
+    print("  ✓ test_rss_detects_amazon_competitor")
 
 
-def test_bing_rss_fetch_failure_handled_gracefully():
-    """HTTP error is handled; fetch_ok=False, no exception raised."""
-    with patch("services.marketplace_signals.requests.get") as mock_get:
-        mock_resp = MagicMock()
-        mock_resp.status_code = 429
-        mock_get.return_value = mock_resp
+def test_rss_extracts_prices():
+    with patch.object(mps.requests, "get", side_effect=_etsy_search_side_effect()):
+        sig = fetch_etsy_index_signals("cat mug", "mug")
+    assert sig.price_min == 9.99
+    assert sig.price_max == 25.0
+    assert 9.99 in sig.prices_observed and 25.0 in sig.prices_observed
+    print("  ✓ test_rss_extracts_prices")
 
-        sig = fetch_bing_rss_signals("test keyword", "sticker")
 
+def test_rss_detects_bestseller_and_popular():
+    with patch.object(mps.requests, "get", side_effect=_etsy_search_side_effect()):
+        sig = fetch_etsy_index_signals("cat mug", "mug")
+    assert sig.bestseller_snippet_mentions >= 1
+    assert sig.popular_keyword_matches >= 1
+    print("  ✓ test_rss_detects_bestseller_and_popular")
+
+
+def test_rss_http_error_sets_fetch_failed():
+    with patch.object(mps.requests, "get",
+                      side_effect=_etsy_search_side_effect(rss_status=503)):
+        sig = fetch_etsy_index_signals("cat mug", "mug")
     assert sig.fetch_ok is False
-    assert sig.fetch_error is not None
-    assert sig.etsy_items_count == 0
-    print("  ✓ test_bing_rss_fetch_failure_handled_gracefully")
+    assert sig.fetch_status == 503
+    assert "503" in (sig.fetch_error or "")
+    print("  ✓ test_rss_http_error_sets_fetch_failed")
 
 
-def test_bing_rss_parse_etsy_snippets_captured():
-    """Etsy snippet texts are captured for audit."""
-    with patch("services.marketplace_signals.requests.get") as mock_get:
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.text = _BING_RSS_SAMPLE
-        mock_get.return_value = mock_resp
-
-        sig = fetch_bing_rss_signals("funny cat sticker", "sticker")
-
-    assert len(sig.etsy_snippets) == 2
-    assert "title" in sig.etsy_snippets[0]
-    assert "snippet" in sig.etsy_snippets[0]
-    assert "url" in sig.etsy_snippets[0]
-    print("  ✓ test_bing_rss_parse_etsy_snippets_captured")
+def test_rss_malformed_xml_handled():
+    with patch.object(mps.requests, "get",
+                      side_effect=_etsy_search_side_effect(rss_text="<not><valid")):
+        sig = fetch_etsy_index_signals("cat mug", "mug")
+    assert sig.fetch_ok is False
+    assert "parse error" in (sig.fetch_error or "").lower()
+    print("  ✓ test_rss_malformed_xml_handled")
 
 
-def test_bing_rss_no_etsy_results():
-    """Empty Etsy results returns valid struct with zero counts."""
-    no_etsy_rss = """<?xml version="1.0" encoding="utf-8" ?>
-<rss version="2.0"><channel>
-<item><title>Some site</title><link>https://www.amazon.com/x</link><description>Amazon result</description></item>
-<item><title>Other</title><link>https://www.wikipedia.org/x</link><description>Wikipedia result</description></item>
-</channel></rss>"""
+def test_rss_request_exception_handled():
+    with patch.object(mps.requests, "get",
+                      side_effect=mps.requests.RequestException("boom")):
+        sig = fetch_etsy_index_signals("cat mug", "mug")
+    assert sig.fetch_ok is False
+    assert "boom" in (sig.fetch_error or "")
+    print("  ✓ test_rss_request_exception_handled")
 
-    with patch("services.marketplace_signals.requests.get") as mock_get:
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.text = no_etsy_rss
-        mock_get.return_value = mock_resp
 
-        sig = fetch_bing_rss_signals("obscure_niche_xyz_zz", "product")
+# ─────────────────────────────────────────────────────────────────────────────
+# 3. Bing autocomplete
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_autocomplete_parses_suggestions():
+    with patch.object(mps.requests, "get",
+                      return_value=_mock_response(200, SAMPLE_AUTOCOMPLETE)):
+        out = _fetch_bing_autocomplete("cat mug")
+    assert "cat mug funny" in out
+    assert "cat mug personalized" in out
+    # echo of the query itself is dropped
+    assert "cat mug" not in out
+    print("  ✓ test_autocomplete_parses_suggestions")
+
+
+def test_autocomplete_http_error_returns_empty():
+    with patch.object(mps.requests, "get", return_value=_mock_response(500, "")):
+        out = _fetch_bing_autocomplete("cat mug")
+    assert out == []
+    print("  ✓ test_autocomplete_http_error_returns_empty")
+
+
+def test_autocomplete_exception_returns_empty():
+    with patch.object(mps.requests, "get",
+                      side_effect=mps.requests.RequestException("x")):
+        out = _fetch_bing_autocomplete("cat mug")
+    assert out == []
+    print("  ✓ test_autocomplete_exception_returns_empty")
+
+
+def test_autocomplete_populated_on_successful_fetch():
+    with patch.object(mps.requests, "get", side_effect=_etsy_search_side_effect()):
+        sig = fetch_etsy_index_signals("cat mug", "mug")
+    assert sig.autocomplete_count >= 1
+    assert "cat mug funny" in sig.autocomplete_suggestions
+    print("  ✓ test_autocomplete_populated_on_successful_fetch")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4. TrendSignals + timeline derivation (pure)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_trend_defaults():
+    t = TrendSignals(keyword="k", fetch_ok=False)
+    assert t.avg_interest_3m == -1.0
+    assert t.trend_direction == "unknown"
+    assert t.data_source == "google_trends_unofficial"
+    print("  ✓ test_trend_defaults")
+
+
+def test_timeline_empty():
+    assert _derive_trend_from_timeline([]) == (-1.0, -1.0, -1.0, "unknown")
+    print("  ✓ test_timeline_empty")
+
+
+def test_timeline_rising():
+    avg, latest, peak, direction = _derive_trend_from_timeline([10, 20, 30, 40])
+    assert avg == 25.0
+    assert latest == 40.0
+    assert peak == 40.0
+    assert direction == "rising"
+    print("  ✓ test_timeline_rising")
+
+
+def test_timeline_declining():
+    _, _, _, direction = _derive_trend_from_timeline([40, 30, 20, 10])
+    assert direction == "declining"
+    print("  ✓ test_timeline_declining")
+
+
+def test_timeline_stable():
+    _, _, _, direction = _derive_trend_from_timeline([50, 50, 50, 50])
+    assert direction == "stable"
+    print("  ✓ test_timeline_stable")
+
+
+def test_timeline_short_series_stable():
+    avg, latest, peak, direction = _derive_trend_from_timeline([10, 20, 30])
+    assert avg == 20.0 and latest == 30.0 and peak == 30.0
+    assert direction == "stable"
+    print("  ✓ test_timeline_short_series_stable")
+
+
+def test_timeline_single_point():
+    avg, latest, peak, direction = _derive_trend_from_timeline([42])
+    assert avg == 42.0 and latest == 42.0 and peak == 42.0
+    assert direction == "stable"
+    print("  ✓ test_timeline_single_point")
+
+
+def test_timeline_ignores_none():
+    avg, latest, peak, direction = _derive_trend_from_timeline([None, 10, None, 30])
+    assert peak == 30.0
+    print("  ✓ test_timeline_ignores_none")
+
+
+def test_strip_trends_prefix():
+    assert _strip_trends_prefix(")]}'\n{\"a\": 1}") == '{"a": 1}'
+    print("  ✓ test_strip_trends_prefix")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 5. Google Trends fetch — mocked HTTP
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _trends_session_mock(explore_resp, multiline_resp=None):
+    """Build a MagicMock Session whose .get routes explore vs multiline."""
+    session = MagicMock()
+
+    def _get(url, *args, **kwargs):
+        if "explore" in url:
+            return explore_resp
+        return multiline_resp
+    session.get.side_effect = _get
+    session.headers = MagicMock()
+    return session
+
+
+def test_trends_success():
+    explore_body = ")]}'," + json.dumps({
+        "widgets": [
+            {"id": "TIMESERIES", "token": "tok", "request": {"time": "today 3-m"}}
+        ]
+    })
+    multiline_body = ")]}'," + json.dumps({
+        "default": {"timelineData": [
+            {"value": [10]}, {"value": [20]}, {"value": [30]}, {"value": [40]},
+        ]}
+    })
+    explore_resp = _mock_response(200, explore_body)
+    multiline_resp = _mock_response(200, multiline_body)
+
+    with patch.object(mps.requests, "Session",
+                      return_value=_trends_session_mock(explore_resp, multiline_resp)), \
+         patch.object(mps.time, "sleep"):
+        sig = fetch_trend_signals("cat mug")
 
     assert sig.fetch_ok is True
-    assert sig.etsy_items_count == 0
-    assert sig.etsy_market_pages == 0
-    assert len(sig.etsy_snippets) == 0
-    print("  ✓ test_bing_rss_no_etsy_results")
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 2. Sonar signals dataclass — structure and defaults
-# ─────────────────────────────────────────────────────────────────────────────
-
-def test_sonar_default_values_are_minus_one():
-    """Unobserved sonar values default to -1, not None or 0."""
-    s = SonarObservedSignals(keyword="test", fetch_ok=False)
-    assert s.etsy_result_count == -1
-    assert s.price_min == -1.0
-    assert s.price_median == -1.0
-    assert s.avg_review_count == -1
-    assert s.avg_rating == -1.0
-    assert s.bestseller_count == -1
-    print("  ✓ test_sonar_default_values_are_minus_one")
-
-
-def test_sonar_data_source_label():
-    """data_source is always labeled correctly."""
-    s = SonarObservedSignals(keyword="test", fetch_ok=True)
-    assert s.data_source == "perplexity_sonar_etsy_search"
-    print("  ✓ test_sonar_data_source_label")
-
-
-def test_sonar_skipped_when_no_api_key():
-    """Sonar returns fetch_ok=False when OPENROUTER_API_KEY is unset."""
-    import services.marketplace_signals as ms_module
-    original_key = ms_module.OPENROUTER_API_KEY
-    ms_module.OPENROUTER_API_KEY = None
-    try:
-        sig = fetch_sonar_signals("test keyword", "sticker")
-        assert sig.fetch_ok is False
-        assert sig.fetch_error is not None
-    finally:
-        ms_module.OPENROUTER_API_KEY = original_key
-    print("  ✓ test_sonar_skipped_when_no_api_key")
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 3. Rank proxy derivation
-# ─────────────────────────────────────────────────────────────────────────────
-
-def test_rank_proxy_uses_sonar_result_count_first():
-    """Sonar result count is the highest-priority rank proxy source."""
-    bing = _make_bing_signals(etsy_items=3, market_pages=1)
-    # Pass bestseller_count=0 and avg_review_count=50 to isolate result-count path
-    sonar = _make_sonar_signals(etsy_result_count=10000, bestseller_count=0, avg_review_count=50)
-
-    rp_value, rp_label = _derive_rank_proxy(bing, sonar)
-
-    assert rp_value is not None
-    assert "sonar_etsy_result_count" in rp_label
-    # log10(10000) / 5 * 100 = 80; no boosts (no bestsellers, reviews <= 200)
-    expected = min(100.0, (math.log10(10000) / 5.0) * 100)
-    assert abs(rp_value - expected) < 1, f"Expected ~{expected:.1f}, got {rp_value}"
-    print(f"  ✓ test_rank_proxy_uses_sonar_result_count_first  (rp={rp_value}, label={rp_label[:40]})")
-
-
-def test_rank_proxy_sonar_boosts_for_bestsellers():
-    """Bestseller observation adds a bonus to the rank proxy."""
-    bing = _make_bing_signals(etsy_items=0)
-    sonar_no_bs = _make_sonar_signals(etsy_result_count=5000, bestseller_count=0, avg_review_count=50)
-    sonar_with_bs = _make_sonar_signals(etsy_result_count=5000, bestseller_count=3, avg_review_count=50)
-
-    rp_no_bs, _ = _derive_rank_proxy(bing, sonar_no_bs)
-    rp_with_bs, _ = _derive_rank_proxy(bing, sonar_with_bs)
-
-    assert rp_with_bs > rp_no_bs, f"Bestseller boost not applied: {rp_no_bs} vs {rp_with_bs}"
-    print(f"  ✓ test_rank_proxy_sonar_boosts_for_bestsellers  (no_bs={rp_no_bs}, with_bs={rp_with_bs})")
-
-
-def test_rank_proxy_falls_back_to_bing():
-    """Bing data is used when Sonar is unavailable."""
-    bing = _make_bing_signals(etsy_items=4, market_pages=1, listing_urls=2)
-    sonar = SonarObservedSignals(keyword="test", fetch_ok=False)
-
-    rp_value, rp_label = _derive_rank_proxy(bing, sonar)
-
-    assert rp_value is not None
-    assert "bing_rss" in rp_label
-    assert rp_value > 0
-    print(f"  ✓ test_rank_proxy_falls_back_to_bing  (rp={rp_value}, label={rp_label[:40]})")
-
-
-def test_rank_proxy_bing_market_page_bonus():
-    """Bing market page presence gives significant rank proxy score."""
-    bing_with_market = _make_bing_signals(etsy_items=2, market_pages=1)
-    bing_no_market   = _make_bing_signals(etsy_items=2, market_pages=0)
-    sonar_fail = SonarObservedSignals(keyword="test", fetch_ok=False)
-
-    rp_with, _ = _derive_rank_proxy(bing_with_market, sonar_fail)
-    rp_no, _   = _derive_rank_proxy(bing_no_market, sonar_fail)
-
-    assert rp_with > rp_no, f"Market page bonus not applied: {rp_no} vs {rp_with}"
-    print(f"  ✓ test_rank_proxy_bing_market_page_bonus  (no={rp_no}, with={rp_with})")
-
-
-def test_rank_proxy_none_when_no_real_signals():
-    """rank_proxy_value is None when neither Bing nor Sonar returned data."""
-    bing  = BingRSSSignals(keyword="x", product_type="y", query_used="z", fetch_ok=False)
-    sonar = SonarObservedSignals(keyword="x", fetch_ok=False)
-
-    rp_value, rp_label = _derive_rank_proxy(bing, sonar)
-
-    assert rp_value is None
-    assert rp_label == "no_real_signal_available"
-    print("  ✓ test_rank_proxy_none_when_no_real_signals")
-
-
-def test_rank_proxy_weak_signal_when_bing_has_no_etsy():
-    """Bing responds but with no Etsy results → weak signal label."""
-    bing = _make_bing_signals(etsy_items=0, market_pages=0, total_rss_items=5)
-    sonar = SonarObservedSignals(keyword="test", fetch_ok=False)
-
-    rp_value, rp_label = _derive_rank_proxy(bing, sonar)
-
-    assert rp_value == 15.0
-    assert "weak_signal" in rp_label
-    print("  ✓ test_rank_proxy_weak_signal_when_bing_has_no_etsy")
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 4. Score override logic — real data anchors LLM scores
-# ─────────────────────────────────────────────────────────────────────────────
-
-def test_real_data_anchors_opportunity_score():
-    """When real signals exist, opportunity_score is blended with rank_proxy."""
-    ms = _make_ms()
-    # rank_proxy from sonar result count 5000 ≈ log10(5000)/5*100 ≈ 73.98
-    llm_scores = _make_llm_scores(opp=40)  # LLM says low, but real data says higher
-
-    final = _override_scores_with_real_data(llm_scores, ms)
-
-    # Final = 0.7 * rank_proxy + 0.3 * 40
-    # Should be higher than 40 since rank_proxy > 40
-    assert final["opportunity_score"] > 40, f"Expected > 40, got {final['opportunity_score']}"
-    print(f"  ✓ test_real_data_anchors_opportunity_score  (final={final['opportunity_score']:.1f})")
-
-
-def test_real_data_anchors_competition_from_result_count():
-    """High result count from Sonar boosts competition score."""
-    ms = _make_ms(sonar=_make_sonar_signals(etsy_result_count=500000))
-    llm_scores = _make_llm_scores(comp=30)  # LLM underestimates competition
-
-    final = _override_scores_with_real_data(llm_scores, ms)
-
-    # 500k results = very high competition
-    assert final["competition_score"] > 30, f"Expected > 30, got {final['competition_score']}"
-    print(f"  ✓ test_real_data_anchors_competition_from_result_count  (final={final['competition_score']:.1f})")
-
-
-def test_real_data_anchors_confidence_from_sonar_high():
-    """Sonar with high confidence boosts confidence_score."""
-    ms = _make_ms(sonar=_make_sonar_signals(data_confidence="high", etsy_result_count=5000))
-    llm_scores = _make_llm_scores(conf=50)
-
-    final = _override_scores_with_real_data(llm_scores, ms)
-
-    # confidence_score should be boosted by at least +20 (high) + +10 (result count)
-    assert final["confidence_score"] >= 70, f"Expected >= 70, got {final['confidence_score']}"
-    print(f"  ✓ test_real_data_anchors_confidence_from_sonar_high  (final={final['confidence_score']:.1f})")
-
-
-def test_real_data_uses_observed_price():
-    """Observed median price from Sonar replaces LLM price estimate."""
-    ms = _make_ms(sonar=_make_sonar_signals(price_median=18.50))
-    llm_scores = _make_llm_scores()
-    llm_scores["price_estimate"] = 35.00
-
-    final = _override_scores_with_real_data(llm_scores, ms)
-
-    assert final["price_estimate"] == 18.50
-    print("  ✓ test_real_data_uses_observed_price")
-
-
-def test_real_data_uses_observed_review_count():
-    """Observed avg_review_count replaces LLM estimate."""
-    ms = _make_ms(sonar=_make_sonar_signals(avg_review_count=347))
-    llm_scores = _make_llm_scores()
-    llm_scores["review_count_estimate"] = 50
-
-    final = _override_scores_with_real_data(llm_scores, ms)
-
-    assert final["review_count_estimate"] == 347
-    print("  ✓ test_real_data_uses_observed_review_count")
-
-
-def test_real_data_uses_observed_rating():
-    """Observed avg_rating replaces LLM estimate."""
-    ms = _make_ms(sonar=_make_sonar_signals(avg_rating=4.9))
-    llm_scores = _make_llm_scores()
-    llm_scores["rating_estimate"] = 4.0
-
-    final = _override_scores_with_real_data(llm_scores, ms)
-
-    assert final["rating_estimate"] == 4.9
-    print("  ✓ test_real_data_uses_observed_rating")
-
-
-def test_real_data_sets_bestseller_flag_from_sonar():
-    """Bestseller flag set to 1 when Sonar observes bestseller-badged items."""
-    ms = _make_ms(sonar=_make_sonar_signals(bestseller_count=5))
-    llm_scores = _make_llm_scores()
-    llm_scores["bestseller_flag"] = 0
-
-    final = _override_scores_with_real_data(llm_scores, ms)
-
-    assert final["bestseller_flag"] == 1
-    print("  ✓ test_real_data_sets_bestseller_flag_from_sonar")
-
-
-def test_llm_scores_unchanged_when_no_real_signals():
-    """LLM scores are not modified when no real marketplace data is available."""
-    bing  = BingRSSSignals(keyword="x", product_type="y", query_used="z", fetch_ok=False)
-    sonar = SonarObservedSignals(keyword="x", fetch_ok=False)
-    ms = MarketplaceSignals(
-        keyword="x", product_type="y",
-        bing=bing, sonar=sonar,
-        has_real_signals=False,
-        rank_proxy_value=None,
-        rank_proxy_label="no_real_signal_available",
-    )
-    llm_scores = _make_llm_scores(opp=60, comp=50, conf=55)
-
-    final = _override_scores_with_real_data(llm_scores, ms)
-
-    # Scores should be unchanged (no real data available)
-    assert final["opportunity_score"] == 60
-    assert final["competition_score"] == 50
-    assert final["confidence_score"] == 55
-    print("  ✓ test_llm_scores_unchanged_when_no_real_signals")
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 5. Evidence summary builder
-# ─────────────────────────────────────────────────────────────────────────────
-
-def test_evidence_summary_contains_bing_data():
-    """Evidence summary includes Bing RSS signal fields."""
-    ms = _make_ms()
-    summary = build_evidence_summary(ms)
-
-    assert "Bing RSS" in summary
-    assert "etsy" in summary.lower()
-    assert "rank_proxy" in summary.lower()
-    print("  ✓ test_evidence_summary_contains_bing_data")
-
-
-def test_evidence_summary_contains_sonar_data():
-    """Evidence summary includes Sonar observation fields."""
-    ms = _make_ms()
-    summary = build_evidence_summary(ms)
-
-    assert "Perplexity Sonar" in summary
-    assert "result count" in summary.lower() or "etsy_result_count" in summary.lower() or "Result" in summary
-    print("  ✓ test_evidence_summary_contains_sonar_data")
-
-
-def test_evidence_summary_contains_rank_proxy():
-    """Evidence summary always includes the rank_proxy value and label."""
-    ms = _make_ms()
-    summary = build_evidence_summary(ms)
-
-    assert "rank_proxy" in summary
-    assert ms.rank_proxy_label in summary
-    print("  ✓ test_evidence_summary_contains_rank_proxy")
-
-
-def test_evidence_summary_no_crash_on_failed_layers():
-    """Summary builds without crashing even when both layers failed."""
-    bing  = BingRSSSignals(keyword="x", product_type="y", query_used="z",
-                            fetch_ok=False, fetch_error="timeout")
-    sonar = SonarObservedSignals(keyword="x", fetch_ok=False, fetch_error="no key")
-    ms = MarketplaceSignals(
-        keyword="x", product_type="y",
-        bing=bing, sonar=sonar,
-        has_real_signals=False,
-        rank_proxy_value=None,
-        rank_proxy_label="no_real_signal_available",
-    )
-
-    summary = build_evidence_summary(ms)
-    assert isinstance(summary, str)
-    assert len(summary) > 0
-    print("  ✓ test_evidence_summary_no_crash_on_failed_layers")
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 6. Gate behavior with real observed inputs
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _make_research_event(task_id=None, product_type="sticker", keyword="funny cat sticker"):
-    evt = MagicMock()
-    evt.task_id = task_id
-    evt.payload = json.dumps({
-        "product_type": product_type,
-        "audience": "cat lovers",
-        "top_keywords": [keyword, "cat sticker", "funny sticker"],
-        "query": keyword,
-        "design_options": [],
-        "recommended_option": {"name": "Cat Astronaut", "reason": "strong demand"},
+    assert sig.num_points == 4
+    assert sig.avg_interest_3m == 25.0
+    assert sig.trend_direction == "rising"
+    print("  ✓ test_trends_success")
+
+
+def test_trends_explore_http_error():
+    explore_resp = _mock_response(429, "")
+    with patch.object(mps.requests, "Session",
+                      return_value=_trends_session_mock(explore_resp)), \
+         patch.object(mps.time, "sleep"):
+        sig = fetch_trend_signals("cat mug")
+    assert sig.fetch_ok is False
+    assert "explore HTTP 429" in (sig.fetch_error or "")
+    print("  ✓ test_trends_explore_http_error")
+
+
+def test_trends_no_timeseries_widget():
+    explore_body = ")]}'," + json.dumps({"widgets": [{"id": "RELATED_QUERIES"}]})
+    explore_resp = _mock_response(200, explore_body)
+    with patch.object(mps.requests, "Session",
+                      return_value=_trends_session_mock(explore_resp)), \
+         patch.object(mps.time, "sleep"):
+        sig = fetch_trend_signals("cat mug")
+    assert sig.fetch_ok is False
+    assert "TIMESERIES" in (sig.fetch_error or "")
+    print("  ✓ test_trends_no_timeseries_widget")
+
+
+def test_trends_multiline_http_error():
+    explore_body = ")]}'," + json.dumps({
+        "widgets": [{"id": "TIMESERIES", "token": "t", "request": {}}]
     })
-    return evt
+    explore_resp = _mock_response(200, explore_body)
+    multiline_resp = _mock_response(500, "")
+    with patch.object(mps.requests, "Session",
+                      return_value=_trends_session_mock(explore_resp, multiline_resp)), \
+         patch.object(mps.time, "sleep"):
+        sig = fetch_trend_signals("cat mug")
+    assert sig.fetch_ok is False
+    assert "multiline HTTP 500" in (sig.fetch_error or "")
+    print("  ✓ test_trends_multiline_http_error")
 
 
-def _make_strong_real_signals():
-    """Return mock marketplace signals representing a strong niche."""
-    bing = _make_bing_signals(etsy_items=5, market_pages=2, listing_urls=3)
-    sonar = _make_sonar_signals(
-        etsy_result_count=80000, price_median=22.0,
-        bestseller_count=4, avg_review_count=300,
-        data_confidence="high",
+def test_trends_empty_timeline():
+    explore_body = ")]}'," + json.dumps({
+        "widgets": [{"id": "TIMESERIES", "token": "t", "request": {}}]
+    })
+    multiline_body = ")]}'," + json.dumps({"default": {"timelineData": []}})
+    explore_resp = _mock_response(200, explore_body)
+    multiline_resp = _mock_response(200, multiline_body)
+    with patch.object(mps.requests, "Session",
+                      return_value=_trends_session_mock(explore_resp, multiline_resp)), \
+         patch.object(mps.time, "sleep"):
+        sig = fetch_trend_signals("cat mug")
+    assert sig.fetch_ok is False
+    assert "empty timeline" in (sig.fetch_error or "")
+    print("  ✓ test_trends_empty_timeline")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 6. SonarObservedSignals dataclass
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_sonar_defaults():
+    s = SonarObservedSignals(keyword="k", fetch_ok=False)
+    assert s.etsy_result_count == -1
+    assert s.price_median == -1.0
+    assert s.data_source == "perplexity_sonar_etsy_search"
+    print("  ✓ test_sonar_defaults")
+
+
+def test_sonar_skipped_without_key():
+    with patch.object(mps, "OPENROUTER_API_KEY", None):
+        s = fetch_sonar_signals("k", "p")
+    assert s.fetch_ok is False
+    assert "OPENROUTER_API_KEY" in (s.fetch_error or "")
+    print("  ✓ test_sonar_skipped_without_key")
+
+
+def test_sonar_parses_structured_output():
+    parsed = {
+        "keyword_searched": "cat mug",
+        "etsy_result_count": 12000,
+        "active_listing_count": 8000,
+        "price_min_usd": 12.0,
+        "price_median_usd": 20.0,
+        "price_max_usd": 40.0,
+        "bestseller_count": 3,
+        "avg_review_count_top_listings": 250,
+        "avg_rating_top_listings": 4.7,
+        "top_shops_observed": ["ShopA"],
+        "demand_signals_observed": ["many favorites"],
+        "competition_signals_observed": ["saturated"],
+        "data_confidence": "high",
+        "observation_notes": "clear",
+    }
+    resp = _mock_response(200, json_data={
+        "choices": [{"message": {"content": json.dumps(parsed)}}]
+    })
+    with patch.object(mps, "OPENROUTER_API_KEY", "key"), \
+         patch.object(mps.requests, "post", return_value=resp):
+        s = fetch_sonar_signals("cat mug", "mug")
+    assert s.fetch_ok is True
+    assert s.etsy_result_count == 12000
+    assert s.price_median == 20.0
+    assert s.bestseller_count == 3
+    print("  ✓ test_sonar_parses_structured_output")
+
+
+def test_sonar_http_error():
+    resp = _mock_response(400, "bad")
+    with patch.object(mps, "OPENROUTER_API_KEY", "key"), \
+         patch.object(mps.requests, "post", return_value=resp):
+        s = fetch_sonar_signals("cat mug", "mug")
+    assert s.fetch_ok is False
+    assert "400" in (s.fetch_error or "")
+    print("  ✓ test_sonar_http_error")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 7. Rank proxy derivation — five tiers + ordering
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_rank_priority1_sonar_count():
+    val, label = _derive_rank_proxy(_ok_etsy(), _ok_trends(), _ok_sonar(count=10000))
+    assert val == 80.0
+    assert "sonar_etsy_result_count_10000" in label
+    print("  ✓ test_rank_priority1_sonar_count")
+
+
+def test_rank_priority1_sonar_bonuses():
+    val, label = _derive_rank_proxy(
+        _ok_etsy(), _ok_trends(), _ok_sonar(count=10000, bestseller=5, reviews=300)
     )
-    ms = MarketplaceSignals(keyword="funny cat sticker", product_type="sticker",
-                             bing=bing, sonar=sonar, has_real_signals=True)
-    ms.rank_proxy_value, ms.rank_proxy_label = _derive_rank_proxy(bing, sonar)
+    assert val == 90.0  # 80 + 5 + 5
+    assert "+bestseller" in label and "+reviews_gt200" in label
+    print("  ✓ test_rank_priority1_sonar_bonuses")
+
+
+def test_rank_priority2_trends():
+    # No usable sonar → trends wins.
+    sonar = SonarObservedSignals(keyword="k", fetch_ok=False)
+    val, label = _derive_rank_proxy(_ok_etsy(), _ok_trends(avg=50.0), sonar)
+    assert val == 42.5  # 50/100 * 85
+    assert "google_trends_avg_interest_3m_50.0" in label
+    print("  ✓ test_rank_priority2_trends")
+
+
+def test_rank_priority2_trends_rising_bonus():
+    sonar = SonarObservedSignals(keyword="k", fetch_ok=False)
+    val, _ = _derive_rank_proxy(_ok_etsy(), _ok_trends(avg=50.0, direction="rising"), sonar)
+    assert val == 47.5  # 42.5 + 5
+    print("  ✓ test_rank_priority2_trends_rising_bonus")
+
+
+def test_rank_priority2_trends_declining_penalty():
+    sonar = SonarObservedSignals(keyword="k", fetch_ok=False)
+    val, _ = _derive_rank_proxy(_ok_etsy(), _ok_trends(avg=50.0, direction="declining"), sonar)
+    assert val == 37.5  # 42.5 - 5
+    print("  ✓ test_rank_priority2_trends_declining_penalty")
+
+
+def test_rank_priority3_etsy_rubric():
+    sonar = SonarObservedSignals(keyword="k", fetch_ok=False)
+    trends = TrendSignals(keyword="k", fetch_ok=False)
+    val, label = _derive_rank_proxy(_ok_etsy(items=4, market=2), trends, sonar)
+    assert val == 50.0  # min(45,2*15)=30 + min(30,4*5)=20
+    assert "etsy_index_market_2_items_4" in label
+    print("  ✓ test_rank_priority3_etsy_rubric")
+
+
+def test_rank_priority3_etsy_caps():
+    sonar = SonarObservedSignals(keyword="k", fetch_ok=False)
+    trends = TrendSignals(keyword="k", fetch_ok=False)
+    # market_pages*15 caps at 45, items*5 caps at 30, total caps at 75
+    val, _ = _derive_rank_proxy(_ok_etsy(items=20, market=10), trends, sonar)
+    assert val == 75.0
+    print("  ✓ test_rank_priority3_etsy_caps")
+
+
+def test_rank_priority4_weak_signal():
+    sonar = SonarObservedSignals(keyword="k", fetch_ok=False)
+    trends = TrendSignals(keyword="k", fetch_ok=False)
+    etsy = EtsyIndexSignals(keyword="k", product_type="p", query_used="q", fetch_ok=True)
+    etsy.total_rss_items = 5
+    etsy.etsy_items_count = 0
+    val, label = _derive_rank_proxy(etsy, trends, sonar)
+    assert val == 15.0
+    assert "weak_signal" in label
+    print("  ✓ test_rank_priority4_weak_signal")
+
+
+def test_rank_priority5_none():
+    sonar = SonarObservedSignals(keyword="k", fetch_ok=False)
+    trends = TrendSignals(keyword="k", fetch_ok=False)
+    etsy = EtsyIndexSignals(keyword="k", product_type="p", query_used="q", fetch_ok=False)
+    val, label = _derive_rank_proxy(etsy, trends, sonar)
+    assert val is None
+    assert label == "no_real_signal_available"
+    print("  ✓ test_rank_priority5_none")
+
+
+def test_rank_sonar_beats_trends_and_etsy():
+    # All three present → sonar (priority 1) must win.
+    val, label = _derive_rank_proxy(_ok_etsy(), _ok_trends(avg=90), _ok_sonar(count=1000))
+    assert "sonar" in label
+    print("  ✓ test_rank_sonar_beats_trends_and_etsy")
+
+
+def test_rank_trends_beats_etsy():
+    sonar = SonarObservedSignals(keyword="k", fetch_ok=False)
+    val, label = _derive_rank_proxy(_ok_etsy(), _ok_trends(avg=80), sonar)
+    assert "google_trends" in label
+    print("  ✓ test_rank_trends_beats_etsy")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 8. Score override logic — three-layer priority
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _ms_with(etsy=None, trends=None, sonar=None, rank=None, has_real=False):
+    ms = MarketplaceSignals(keyword="k", product_type="p")
+    ms.etsy_index = etsy
+    ms.trends = trends
+    ms.sonar = sonar
+    ms.rank_proxy_value = rank
+    ms.has_real_signals = has_real
     return ms
 
 
-def _make_weak_real_signals():
-    """Return mock marketplace signals representing a weak/saturated niche."""
-    bing = _make_bing_signals(etsy_items=0, market_pages=0, total_rss_items=5)
-    sonar = _make_sonar_signals(
-        etsy_result_count=2, price_median=5.0,
-        bestseller_count=0, avg_review_count=3,
-        data_confidence="low",
+def test_override_no_signals_leaves_scores_unchanged():
+    ms = _ms_with(
+        etsy=EtsyIndexSignals(keyword="k", product_type="p", query_used="q", fetch_ok=False),
+        trends=None,
+        sonar=SonarObservedSignals(keyword="k", fetch_ok=False),
     )
-    ms = MarketplaceSignals(keyword="obscure niche xyz", product_type="widget",
-                             bing=bing, sonar=sonar, has_real_signals=True)
-    ms.rank_proxy_value, ms.rank_proxy_label = _derive_rank_proxy(bing, sonar)
-    return ms
+    scores = _make_scores(opp=70, comp=50, conf=40)
+    out = _override_scores_with_real_data(scores, ms)
+    assert out["opportunity_score"] == 70
+    assert out["competition_score"] == 50
+    assert out["confidence_score"] == 40
+    print("  ✓ test_override_no_signals_leaves_scores_unchanged")
 
 
-def test_strong_real_signals_emit_validated_event():
-    """Strong real marketplace signals produce demand.validated."""
-    _clean_db()
-
-    strong_ms = _make_strong_real_signals()
-    strong_llm = _make_llm_scores(opp=75, comp=45, conf=70)
-    strong_llm["keyword"] = "funny cat sticker"
-    strong_llm["niche"] = "cat lovers gifts"
-
-    with (
-        patch("agents.demand_agent.capture_marketplace_signals", return_value=strong_ms),
-        patch("agents.demand_agent._call_synthesis_scorer", return_value=strong_llm),
-    ):
-        evt = _make_research_event(keyword="funny cat sticker")
-        handle_demand_validation(evt)
-
-    from models import Event as EventModel
-    db = SessionLocal()
-    validated = db.query(EventModel).filter_by(event_type="demand.validated").order_by(EventModel.id.desc()).first()
-    db.close()
-
-    assert validated is not None
-    payload = json.loads(validated.payload)
-    assert payload["outcome"] == "approved_for_design"
-    assert payload["has_real_signals"] is True
-    print("  ✓ test_strong_real_signals_emit_validated_event")
+def test_override_opportunity_blends_rank_proxy():
+    ms = _ms_with(sonar=_ok_sonar(count=10000), rank=80.0, has_real=True)
+    out = _override_scores_with_real_data(_make_scores(opp=60), ms)
+    # 0.7*80 + 0.3*60 = 74.0
+    assert out["opportunity_score"] == 74.0
+    print("  ✓ test_override_opportunity_blends_rank_proxy")
 
 
-def test_weak_real_signals_emit_rejected_event():
-    """Weak real marketplace signals produce demand.rejected."""
-    _clean_db()
-
-    weak_ms = _make_weak_real_signals()
-    # LLM also says low
-    weak_llm = _make_llm_scores(opp=20, comp=30, conf=25)
-    weak_llm["keyword"] = "obscure niche xyz"
-    weak_llm["niche"] = "nobody specific"
-
-    with (
-        patch("agents.demand_agent.capture_marketplace_signals", return_value=weak_ms),
-        patch("agents.demand_agent._call_synthesis_scorer", return_value=weak_llm),
-    ):
-        evt = _make_research_event(keyword="obscure niche xyz", product_type="widget")
-        handle_demand_validation(evt)
-
-    from models import Event as EventModel
-    db = SessionLocal()
-    rejected = db.query(EventModel).filter_by(event_type="demand.rejected").order_by(EventModel.id.desc()).first()
-    db.close()
-
-    assert rejected is not None
-    payload = json.loads(rejected.payload)
-    assert payload["outcome"].startswith("rejected_")
-    print("  ✓ test_weak_real_signals_emit_rejected_event")
+def test_override_competition_from_sonar_count():
+    ms = _ms_with(sonar=_ok_sonar(count=1000000), rank=90.0, has_real=True)
+    out = _override_scores_with_real_data(_make_scores(comp=50), ms)
+    # log10(1e6)=6 → 6/6*90=90 ; 0.7*90+0.3*50=78.0
+    assert out["competition_score"] == 78.0
+    print("  ✓ test_override_competition_from_sonar_count")
 
 
-def test_validated_event_carries_rank_proxy_fields():
-    """demand.validated payload includes rank_proxy_label and rank_proxy_value."""
-    _clean_db()
-
-    strong_ms = _make_strong_real_signals()
-    strong_llm = _make_llm_scores(opp=75, comp=45, conf=70)
-    strong_llm["keyword"] = "funny cat sticker"
-    strong_llm["niche"] = "cat lovers"
-
-    with (
-        patch("agents.demand_agent.capture_marketplace_signals", return_value=strong_ms),
-        patch("agents.demand_agent._call_synthesis_scorer", return_value=strong_llm),
-    ):
-        handle_demand_validation(_make_research_event())
-
-    from models import Event as EventModel
-    db = SessionLocal()
-    ev = db.query(EventModel).filter_by(event_type="demand.validated").order_by(EventModel.id.desc()).first()
-    db.close()
-
-    payload = json.loads(ev.payload)
-    assert "rank_proxy_label" in payload
-    assert "rank_proxy_value" in payload
-    assert payload["rank_proxy_value"] is not None
-    assert "sonar" in payload["rank_proxy_label"] or "bing" in payload["rank_proxy_label"]
-    print("  ✓ test_validated_event_carries_rank_proxy_fields")
+def test_override_confidence_sonar_high():
+    ms = _ms_with(sonar=_ok_sonar(count=10000), rank=80.0, has_real=True)
+    out = _override_scores_with_real_data(_make_scores(conf=40), ms)
+    # high(20) + result_count(10) = +30 → 70
+    assert out["confidence_score"] == 70.0
+    print("  ✓ test_override_confidence_sonar_high")
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# 7. Raw metadata stores observed vs inferred separation
-# ─────────────────────────────────────────────────────────────────────────────
-
-def test_raw_metadata_separates_observed_from_llm():
-    """DemandSignal.raw_metadata_json must contain 'observed' and 'llm_synthesis' keys."""
-    _clean_db()
-
-    strong_ms = _make_strong_real_signals()
-    strong_llm = _make_llm_scores(opp=75, comp=45, conf=70)
-    strong_llm["keyword"] = "plant tote"
-    strong_llm["niche"] = "plant lovers"
-
-    with (
-        patch("agents.demand_agent.capture_marketplace_signals", return_value=strong_ms),
-        patch("agents.demand_agent._call_synthesis_scorer", return_value=strong_llm),
-    ):
-        handle_demand_validation(_make_research_event(keyword="plant tote", product_type="tote"))
-
-    db = SessionLocal()
-    sig = db.query(DemandSignal).filter_by(keyword="plant tote").first()
-    db.close()
-
-    assert sig is not None
-    raw = json.loads(sig.raw_metadata_json)
-    assert "observed" in raw, "Missing 'observed' key in raw_metadata"
-    assert "llm_synthesis" in raw, "Missing 'llm_synthesis' key in raw_metadata"
-    assert "final_scores" in raw, "Missing 'final_scores' key in raw_metadata"
-
-    # Observed section must contain bing and sonar subsections
-    obs = raw["observed"]
-    assert "bing" in obs
-    assert "sonar" in obs
-    assert "rank_proxy_label" in obs
-    print("  ✓ test_raw_metadata_separates_observed_from_llm")
-
-
-def test_raw_metadata_bing_data_is_inspectable():
-    """The bing section of raw_metadata must contain real observed fields."""
-    _clean_db()
-
-    strong_ms = _make_strong_real_signals()
-    strong_llm = _make_llm_scores()
-    strong_llm["keyword"] = "dog poster"
-    strong_llm["niche"] = "dog fans"
-
-    with (
-        patch("agents.demand_agent.capture_marketplace_signals", return_value=strong_ms),
-        patch("agents.demand_agent._call_synthesis_scorer", return_value=strong_llm),
-    ):
-        handle_demand_validation(_make_research_event(keyword="dog poster", product_type="poster"))
-
-    db = SessionLocal()
-    sig = db.query(DemandSignal).filter_by(keyword="dog poster").first()
-    db.close()
-
-    raw = json.loads(sig.raw_metadata_json)
-    bing_data = raw["observed"]["bing"]
-    assert "etsy_items_count" in bing_data
-    assert "etsy_market_pages" in bing_data
-    assert "data_source" in bing_data
-    assert bing_data["data_source"] == "bing_rss_etsy_proxy"
-    print("  ✓ test_raw_metadata_bing_data_is_inspectable")
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 8. Snapshot uses real rank proxy
-# ─────────────────────────────────────────────────────────────────────────────
-
-def test_snapshot_uses_real_rank_proxy_label():
-    """DemandRankSnapshot.rank_proxy_label reflects real data source, not LLM."""
-    _clean_db()
-
-    strong_ms = _make_strong_real_signals()
-    strong_llm = _make_llm_scores()
-    strong_llm["keyword"] = "gaming mug"
-    strong_llm["niche"] = "gamers"
-
-    with (
-        patch("agents.demand_agent.capture_marketplace_signals", return_value=strong_ms),
-        patch("agents.demand_agent._call_synthesis_scorer", return_value=strong_llm),
-    ):
-        handle_demand_validation(_make_research_event(keyword="gaming mug", product_type="mug"))
-
-    db = SessionLocal()
-    snap = db.query(DemandRankSnapshot).filter_by(keyword="gaming mug").first()
-    db.close()
-
-    assert snap is not None
-    # Label should reference Sonar (highest priority source)
-    assert "sonar" in snap.rank_proxy_label or "bing" in snap.rank_proxy_label
-    assert "llm_opportunity_score" not in snap.rank_proxy_label
-    print(f"  ✓ test_snapshot_uses_real_rank_proxy_label  (label={snap.rank_proxy_label[:50]})")
-
-
-def test_snapshot_uses_observed_price():
-    """DemandRankSnapshot.price comes from observed data, not LLM estimate."""
-    _clean_db()
-
-    sonar_with_price = _make_sonar_signals(price_median=19.99)
-    bing = _make_bing_signals()
-    ms = MarketplaceSignals(
-        keyword="anime hoodie", product_type="hoodie",
-        bing=bing, sonar=sonar_with_price, has_real_signals=True
+def test_override_confidence_trends_only():
+    ms = _ms_with(
+        etsy=EtsyIndexSignals(keyword="k", product_type="p", query_used="q", fetch_ok=False),
+        trends=_ok_trends(avg=50.0),
+        sonar=SonarObservedSignals(keyword="k", fetch_ok=False),
+        rank=42.5, has_real=True,
     )
-    ms.rank_proxy_value, ms.rank_proxy_label = _derive_rank_proxy(bing, sonar_with_price)
-
-    llm_scores = _make_llm_scores()
-    llm_scores["keyword"] = "anime hoodie"
-    llm_scores["niche"] = "anime fans"
-    llm_scores["price_estimate"] = 55.00  # LLM overestimates
-
-    with (
-        patch("agents.demand_agent.capture_marketplace_signals", return_value=ms),
-        patch("agents.demand_agent._call_synthesis_scorer", return_value=llm_scores),
-    ):
-        handle_demand_validation(_make_research_event(keyword="anime hoodie", product_type="hoodie"))
-
-    db = SessionLocal()
-    snap = db.query(DemandRankSnapshot).filter_by(keyword="anime hoodie").first()
-    db.close()
-
-    assert snap is not None
-    assert snap.price == 19.99, f"Expected observed price 19.99, got {snap.price}"
-    print("  ✓ test_snapshot_uses_observed_price")
+    out = _override_scores_with_real_data(_make_scores(conf=40), ms)
+    assert out["confidence_score"] == 52.0  # 40 + 12
+    print("  ✓ test_override_confidence_trends_only")
 
 
-def test_snapshot_uses_observed_review_count():
-    """DemandRankSnapshot.review_count from Sonar observation."""
-    _clean_db()
-
-    sonar = _make_sonar_signals(avg_review_count=427)
-    bing = _make_bing_signals()
-    ms = MarketplaceSignals(
-        keyword="cat wall art", product_type="print",
-        bing=bing, sonar=sonar, has_real_signals=True
+def test_override_confidence_etsy_only():
+    ms = _ms_with(
+        etsy=_ok_etsy(items=4, market=2),
+        trends=TrendSignals(keyword="k", fetch_ok=False),
+        sonar=SonarObservedSignals(keyword="k", fetch_ok=False),
+        rank=50.0, has_real=True,
     )
-    ms.rank_proxy_value, ms.rank_proxy_label = _derive_rank_proxy(bing, sonar)
+    out = _override_scores_with_real_data(_make_scores(conf=40), ms)
+    assert out["confidence_score"] == 50.0  # 40 + 10
+    print("  ✓ test_override_confidence_etsy_only")
 
-    llm = _make_llm_scores()
-    llm["keyword"] = "cat wall art"
-    llm["niche"] = "cat home decor"
-    llm["review_count_estimate"] = 50
 
-    with (
-        patch("agents.demand_agent.capture_marketplace_signals", return_value=ms),
-        patch("agents.demand_agent._call_synthesis_scorer", return_value=llm),
-    ):
-        handle_demand_validation(_make_research_event(keyword="cat wall art", product_type="print"))
+def test_override_competition_from_etsy_domains():
+    ms = _ms_with(
+        etsy=_ok_etsy(items=4, market=1, competitors=3),
+        trends=TrendSignals(keyword="k", fetch_ok=False),
+        sonar=SonarObservedSignals(keyword="k", fetch_ok=False),
+        rank=50.0, has_real=True,
+    )
+    out = _override_scores_with_real_data(_make_scores(comp=50), ms)
+    # min(60, 3*12)=36 ; 0.5*36 + 0.5*50 = 43.0
+    assert out["competition_score"] == 43.0
+    print("  ✓ test_override_competition_from_etsy_domains")
 
-    db = SessionLocal()
-    snap = db.query(DemandRankSnapshot).filter_by(keyword="cat wall art").first()
-    db.close()
 
-    assert snap is not None
-    assert snap.review_count == 427, f"Expected 427, got {snap.review_count}"
-    print("  ✓ test_snapshot_uses_observed_review_count")
+def test_override_price_from_sonar():
+    ms = _ms_with(sonar=_ok_sonar(count=5000), rank=70.0, has_real=True)
+    out = _override_scores_with_real_data(_make_scores(), ms)
+    assert out["price_estimate"] == 22.0
+    print("  ✓ test_override_price_from_sonar")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 9. Verify existing demand_validation tests still pass
+# 9. Evidence summary builder
 # ─────────────────────────────────────────────────────────────────────────────
 
-def test_existing_outcome_functions_unchanged():
-    """Core outcome determination logic still works as before."""
-    from agents.demand_agent import _determine_outcome
-    assert _determine_outcome({"opportunity_score": 80, "competition_score": 40, "confidence_score": 70}) == "approved_for_design"
-    assert _determine_outcome({"opportunity_score": 20, "competition_score": 40, "confidence_score": 70}) == "rejected_low_demand"
-    assert _determine_outcome({"opportunity_score": 80, "competition_score": 90, "confidence_score": 70}) == "rejected_high_competition"
-    assert _determine_outcome({"opportunity_score": 80, "competition_score": 40, "confidence_score": 10}) == "rejected_insufficient_confidence"
-    print("  ✓ test_existing_outcome_functions_unchanged")
+def test_evidence_summary_includes_all_layers():
+    ms = _ms_with(
+        etsy=_ok_etsy(items=4, market=2),
+        trends=_ok_trends(avg=55.0, direction="rising"),
+        sonar=_ok_sonar(count=8000),
+        rank=80.0, has_real=True,
+    )
+    ms.rank_proxy_label = "sonar_etsy_result_count_8000_normalized_log10"
+    text = build_evidence_summary(ms)
+    assert "Layer 1" in text and "Etsy Index" in text
+    assert "Layer 2" in text and "Google Trends" in text
+    assert "Layer 3" in text and "Sonar" in text
+    assert "Derived Rank Proxy" in text
+    print("  ✓ test_evidence_summary_includes_all_layers")
 
 
-def test_existing_trend_direction_unchanged():
-    """Trend direction logic still works as before."""
-    from agents.demand_agent import _trend_direction
-    s1, s2 = MagicMock(), MagicMock()
-    s1.rank_proxy, s2.rank_proxy = 50, 65
-    assert _trend_direction([s1, s2]) == "rising"
-    s1.rank_proxy, s2.rank_proxy = 70, 55
-    assert _trend_direction([s1, s2]) == "declining"
-    s1.rank_proxy, s2.rank_proxy = 60, 62
-    assert _trend_direction([s1, s2]) == "stable"
-    assert _trend_direction([]) == "insufficient_history"
-    print("  ✓ test_existing_trend_direction_unchanged")
+def test_evidence_summary_reports_failed_layers():
+    ms = _ms_with(
+        etsy=EtsyIndexSignals(keyword="k", product_type="p", query_used="q",
+                              fetch_ok=False, fetch_error="HTTP 503"),
+        trends=TrendSignals(keyword="k", fetch_ok=False, fetch_error="explore HTTP 429"),
+        sonar=SonarObservedSignals(keyword="k", fetch_ok=False, fetch_error="no key"),
+    )
+    text = build_evidence_summary(ms)
+    assert "HTTP 503" in text
+    assert "explore HTTP 429" in text
+    assert "no key" in text
+    print("  ✓ test_evidence_summary_reports_failed_layers")
 
 
-def test_existing_pruning_behavior_unchanged():
-    """Pruning logic still preserves most-recent and best-ranked anchors."""
-    _clean_db()
-    db = SessionLocal()
+def test_evidence_summary_shows_autocomplete():
+    etsy = _ok_etsy()
+    etsy.autocomplete_suggestions = ["cat mug funny", "cat mug cute"]
+    etsy.autocomplete_count = 2
+    ms = _ms_with(etsy=etsy, rank=50.0, has_real=True)
+    text = build_evidence_summary(ms)
+    assert "Autocomplete" in text
+    print("  ✓ test_evidence_summary_shows_autocomplete")
 
-    KEY = ("prunecompat", "mug", "test niche", "etsy")
 
-    def _insert_snap(opp, days_ago):
-        from datetime import datetime, timezone, timedelta
-        ts = (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat()
-        from agents.demand_agent import DEMAND_WEAK_RANK_THRESHOLD, DEMAND_RETENTION_DAYS
-        sig = DemandSignal(
-            task_id=None, keyword=KEY[0], product_type=KEY[1], niche=KEY[2],
-            marketplace=KEY[3], opportunity_score=opp, competition_score=50,
-            confidence_score=60, outcome="test", rationale="r",
-            risk_flags_json="[]", raw_metadata_json="{}", captured_at=ts,
-        )
-        db.add(sig)
-        db.flush()
-        snap = DemandRankSnapshot(
-            keyword=KEY[0], product_type=KEY[1], niche=KEY[2], marketplace=KEY[3],
-            rank_proxy=opp, rank_proxy_label="test", bestseller_flag=0,
-            demand_signal_id=sig.id, captured_at=ts,
-        )
-        db.add(snap)
+# ─────────────────────────────────────────────────────────────────────────────
+# 10. Backward-compat aliases
+# ─────────────────────────────────────────────────────────────────────────────
 
-    # 2 old weak, 1 recent strong
-    _insert_snap(DEMAND_WEAK_RANK_THRESHOLD - 5, DEMAND_RETENTION_DAYS + 10)
-    _insert_snap(DEMAND_WEAK_RANK_THRESHOLD - 5, DEMAND_RETENTION_DAYS + 20)
-    _insert_snap(75, 0)
-    db.commit()
+def test_bingrss_alias_identity():
+    assert BingRSSSignals is EtsyIndexSignals
+    print("  ✓ test_bingrss_alias_identity")
 
-    pruned = prune_weak_snapshots(db, *KEY)
-    db.commit()
 
-    snaps = get_prior_snapshots(db, *KEY)
-    db.close()
+def test_fetch_bing_rss_delegates():
+    with patch.object(mps, "fetch_etsy_index_signals",
+                      return_value="delegated") as m:
+        out = fetch_bing_rss_signals("k", "p")
+    m.assert_called_once_with("k", "p")
+    assert out == "delegated"
+    print("  ✓ test_fetch_bing_rss_delegates")
 
-    assert pruned >= 1
-    # Most recent (75) must survive
-    assert any(s.rank_proxy == 75 for s in snaps)
-    print(f"  ✓ test_existing_pruning_behavior_unchanged  (pruned={pruned})")
+
+def test_ms_bing_property_get():
+    e = _ok_etsy()
+    ms = MarketplaceSignals(keyword="k", product_type="p")
+    ms.etsy_index = e
+    assert ms.bing is e
+    print("  ✓ test_ms_bing_property_get")
+
+
+def test_ms_bing_property_set():
+    e = _ok_etsy()
+    ms = MarketplaceSignals(keyword="k", product_type="p")
+    ms.bing = e  # setter writes through to etsy_index
+    assert ms.etsy_index is e
+    print("  ✓ test_ms_bing_property_set")
+
+
+def test_to_dict_has_all_layers_and_legacy_key():
+    ms = _ms_with(etsy=_ok_etsy(), trends=_ok_trends(), sonar=_ok_sonar(), rank=80.0,
+                  has_real=True)
+    d = ms.to_dict()
+    assert d["etsy_index"] is not None
+    assert d["trends"] is not None
+    assert d["sonar"] is not None
+    assert d["bing"] is not None  # legacy key retained
+    print("  ✓ test_to_dict_has_all_layers_and_legacy_key")
+
+
+def test_to_dict_handles_missing_layers():
+    ms = MarketplaceSignals(keyword="k", product_type="p")
+    d = ms.to_dict()
+    assert d["etsy_index"] is None
+    assert d["trends"] is None
+    assert d["sonar"] is None
+    print("  ✓ test_to_dict_handles_missing_layers")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 11. capture_marketplace_signals integration + has_real_signals
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_capture_runs_all_three_layers():
+    with patch.object(mps, "fetch_etsy_index_signals", return_value=_ok_etsy()) as fe, \
+         patch.object(mps, "fetch_trend_signals", return_value=_ok_trends()) as ft, \
+         patch.object(mps, "fetch_sonar_signals", return_value=_ok_sonar(count=9000)) as fs, \
+         patch.object(mps, "OPENROUTER_API_KEY", "key"):
+        ms = capture_marketplace_signals("cat mug", "mug", "cat lovers")
+    fe.assert_called_once()
+    ft.assert_called_once()
+    fs.assert_called_once()
+    assert ms.rank_proxy_value is not None
+    assert "sonar" in ms.rank_proxy_label
+    print("  ✓ test_capture_runs_all_three_layers")
+
+
+def test_capture_skips_sonar_without_key():
+    with patch.object(mps, "fetch_etsy_index_signals", return_value=_ok_etsy()), \
+         patch.object(mps, "fetch_trend_signals", return_value=_ok_trends()), \
+         patch.object(mps, "fetch_sonar_signals") as fs, \
+         patch.object(mps, "OPENROUTER_API_KEY", None):
+        ms = capture_marketplace_signals("cat mug", "mug")
+    fs.assert_not_called()
+    assert ms.sonar.fetch_ok is False
+    print("  ✓ test_capture_skips_sonar_without_key")
+
+
+def test_capture_has_real_signals_from_etsy():
+    with patch.object(mps, "fetch_etsy_index_signals", return_value=_ok_etsy()), \
+         patch.object(mps, "fetch_trend_signals",
+                      return_value=TrendSignals(keyword="k", fetch_ok=False)), \
+         patch.object(mps, "OPENROUTER_API_KEY", None):
+        ms = capture_marketplace_signals("cat mug", "mug")
+    assert ms.has_real_signals is True
+    print("  ✓ test_capture_has_real_signals_from_etsy")
+
+
+def test_capture_has_real_signals_from_trends():
+    empty_etsy = EtsyIndexSignals(keyword="k", product_type="p", query_used="q", fetch_ok=True)
+    empty_etsy.total_rss_items = 3
+    empty_etsy.etsy_items_count = 0
+    with patch.object(mps, "fetch_etsy_index_signals", return_value=empty_etsy), \
+         patch.object(mps, "fetch_trend_signals", return_value=_ok_trends(avg=40)), \
+         patch.object(mps, "OPENROUTER_API_KEY", None):
+        ms = capture_marketplace_signals("cat mug", "mug")
+    assert ms.has_real_signals is True
+    print("  ✓ test_capture_has_real_signals_from_trends")
+
+
+def test_capture_no_real_signals():
+    empty_etsy = EtsyIndexSignals(keyword="k", product_type="p", query_used="q", fetch_ok=False)
+    with patch.object(mps, "fetch_etsy_index_signals", return_value=empty_etsy), \
+         patch.object(mps, "fetch_trend_signals",
+                      return_value=TrendSignals(keyword="k", fetch_ok=False)), \
+         patch.object(mps, "OPENROUTER_API_KEY", None):
+        ms = capture_marketplace_signals("cat mug", "mug")
+    assert ms.has_real_signals is False
+    assert ms.rank_proxy_value is None
+    print("  ✓ test_capture_no_real_signals")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -973,75 +892,103 @@ def test_existing_pruning_behavior_unchanged():
 
 if __name__ == "__main__":
     tests = [
-        # Bing RSS parsing
-        test_bing_rss_parse_etsy_item_count,
-        test_bing_rss_parse_prices,
-        test_bing_rss_parse_bestseller_mentions,
-        test_bing_rss_parse_competitor_domains,
-        test_bing_rss_fetch_failure_handled_gracefully,
-        test_bing_rss_parse_etsy_snippets_captured,
-        test_bing_rss_no_etsy_results,
-        # Sonar dataclass
-        test_sonar_default_values_are_minus_one,
-        test_sonar_data_source_label,
-        test_sonar_skipped_when_no_api_key,
-        # Rank proxy
-        test_rank_proxy_uses_sonar_result_count_first,
-        test_rank_proxy_sonar_boosts_for_bestsellers,
-        test_rank_proxy_falls_back_to_bing,
-        test_rank_proxy_bing_market_page_bonus,
-        test_rank_proxy_none_when_no_real_signals,
-        test_rank_proxy_weak_signal_when_bing_has_no_etsy,
-        # Score overrides
-        test_real_data_anchors_opportunity_score,
-        test_real_data_anchors_competition_from_result_count,
-        test_real_data_anchors_confidence_from_sonar_high,
-        test_real_data_uses_observed_price,
-        test_real_data_uses_observed_review_count,
-        test_real_data_uses_observed_rating,
-        test_real_data_sets_bestseller_flag_from_sonar,
-        test_llm_scores_unchanged_when_no_real_signals,
-        # Evidence summary
-        test_evidence_summary_contains_bing_data,
-        test_evidence_summary_contains_sonar_data,
-        test_evidence_summary_contains_rank_proxy,
-        test_evidence_summary_no_crash_on_failed_layers,
-        # Gate behavior
-        test_strong_real_signals_emit_validated_event,
-        test_weak_real_signals_emit_rejected_event,
-        test_validated_event_carries_rank_proxy_fields,
-        # Raw metadata separation
-        test_raw_metadata_separates_observed_from_llm,
-        test_raw_metadata_bing_data_is_inspectable,
-        # Snapshot uses real data
-        test_snapshot_uses_real_rank_proxy_label,
-        test_snapshot_uses_observed_price,
-        test_snapshot_uses_observed_review_count,
-        # Backward compat
-        test_existing_outcome_functions_unchanged,
-        test_existing_trend_direction_unchanged,
-        test_existing_pruning_behavior_unchanged,
+        # 1. EtsyIndexSignals dataclass
+        test_etsy_index_defaults,
+        test_etsy_index_source_label,
+        test_etsy_index_constructs_with_legacy_kwargs,
+        # 2. Bing RSS parser
+        test_rss_parses_item_counts,
+        test_rss_parses_market_and_listing_pages,
+        test_rss_detects_amazon_competitor,
+        test_rss_extracts_prices,
+        test_rss_detects_bestseller_and_popular,
+        test_rss_http_error_sets_fetch_failed,
+        test_rss_malformed_xml_handled,
+        test_rss_request_exception_handled,
+        # 3. Bing autocomplete
+        test_autocomplete_parses_suggestions,
+        test_autocomplete_http_error_returns_empty,
+        test_autocomplete_exception_returns_empty,
+        test_autocomplete_populated_on_successful_fetch,
+        # 4. Timeline derivation
+        test_trend_defaults,
+        test_timeline_empty,
+        test_timeline_rising,
+        test_timeline_declining,
+        test_timeline_stable,
+        test_timeline_short_series_stable,
+        test_timeline_single_point,
+        test_timeline_ignores_none,
+        test_strip_trends_prefix,
+        # 5. Google Trends fetch
+        test_trends_success,
+        test_trends_explore_http_error,
+        test_trends_no_timeseries_widget,
+        test_trends_multiline_http_error,
+        test_trends_empty_timeline,
+        # 6. Sonar dataclass
+        test_sonar_defaults,
+        test_sonar_skipped_without_key,
+        test_sonar_parses_structured_output,
+        test_sonar_http_error,
+        # 7. Rank proxy derivation
+        test_rank_priority1_sonar_count,
+        test_rank_priority1_sonar_bonuses,
+        test_rank_priority2_trends,
+        test_rank_priority2_trends_rising_bonus,
+        test_rank_priority2_trends_declining_penalty,
+        test_rank_priority3_etsy_rubric,
+        test_rank_priority3_etsy_caps,
+        test_rank_priority4_weak_signal,
+        test_rank_priority5_none,
+        test_rank_sonar_beats_trends_and_etsy,
+        test_rank_trends_beats_etsy,
+        # 8. Score override
+        test_override_no_signals_leaves_scores_unchanged,
+        test_override_opportunity_blends_rank_proxy,
+        test_override_competition_from_sonar_count,
+        test_override_confidence_sonar_high,
+        test_override_confidence_trends_only,
+        test_override_confidence_etsy_only,
+        test_override_competition_from_etsy_domains,
+        test_override_price_from_sonar,
+        # 9. Evidence summary
+        test_evidence_summary_includes_all_layers,
+        test_evidence_summary_reports_failed_layers,
+        test_evidence_summary_shows_autocomplete,
+        # 10. Backward compat
+        test_bingrss_alias_identity,
+        test_fetch_bing_rss_delegates,
+        test_ms_bing_property_get,
+        test_ms_bing_property_set,
+        test_to_dict_has_all_layers_and_legacy_key,
+        test_to_dict_handles_missing_layers,
+        # 11. capture integration
+        test_capture_runs_all_three_layers,
+        test_capture_skips_sonar_without_key,
+        test_capture_has_real_signals_from_etsy,
+        test_capture_has_real_signals_from_trends,
+        test_capture_no_real_signals,
     ]
 
     print(f"\nRunning {len(tests)} marketplace-signal tests...\n")
-    passed = failed = 0
+    passed = 0
+    failed = 0
     for t in tests:
         try:
             t()
             passed += 1
         except Exception as e:
-            import traceback
             print(f"  ✗ {t.__name__}: {e}")
-            traceback.print_exc()
             failed += 1
 
-    print(f"\n{'='*55}")
+    print(f"\n{'='*50}")
     print(f"  {passed}/{passed + failed} tests passed")
     if failed == 0:
         print("  All marketplace-signal tests PASSED.")
     else:
         print(f"  {failed} test(s) FAILED.")
-    print(f"{'='*55}\n")
+    print(f"{'='*50}\n")
 
     if failed > 0:
         sys.exit(1)

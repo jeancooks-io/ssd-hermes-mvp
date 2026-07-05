@@ -10,17 +10,23 @@ Captures real marketplace signals, scores them, persists the result, and emits:
   demand.validated  (outcome=approved_for_design)  → pipeline continues
   demand.rejected   (outcome=rejected_*)            → pipeline stops
 
-Signal architecture (two-layer)
----------------------------------
-Layer 1: Bing RSS probe (always runs, no API key needed)
-    - Etsy presence in Bing index, market page existence
+Signal architecture (three-layer, marketplace-first)
+----------------------------------------------------
+Layer 1: Etsy index probe (always runs, no API key needed)
+    - Bing RSS site:etsy.com + Bing autocomplete
+    - Etsy presence in Bing index, market page existence, autocomplete breadth
     - Price hints from snippets, bestseller snippet mentions
-    - Labeled: "bing_rss_etsy_proxy"
+    - Labeled: "bing_rss_etsy_index"
 
-Layer 2: Perplexity Sonar (runs when OPENROUTER_API_KEY is set)
+Layer 2: Google Trends probe (always runs, no API key needed)
+    - Unofficial widget API: interest over time, trend direction
+    - Labeled: "google_trends_unofficial"
+
+Layer 3: Perplexity Sonar (runs when OPENROUTER_API_KEY is set)
     - Live Etsy search observations: result count, price range, bestsellers,
       review counts, ratings, competing shops
     - Labeled: "perplexity_sonar_etsy_search"
+    - The synthesis LLM reasons strictly from the observed evidence summary.
 
 Scoring flow
 ------------
@@ -65,6 +71,7 @@ from services.marketplace_signals import (
     capture_marketplace_signals,
     build_evidence_summary,
     MarketplaceSignals,
+    TrendSignals,
 )
 
 load_dotenv()
@@ -146,15 +153,18 @@ def _call_synthesis_scorer(
 
     prompt = f"""You are a demand-validation analyst for a print-on-demand Etsy store.
 
-You have been given REAL OBSERVED marketplace data from live searches.
-Use this evidence as the primary input for your scoring. Do not guess where
-evidence is available — anchor your scores to what was actually observed.
+You have been given REAL OBSERVED marketplace data from live searches across
+three layers (Etsy index, Google Trends, Perplexity Sonar). Reason STRICTLY
+from this observed evidence. Do NOT invent numbers, do NOT fall back to
+training-data estimates for anything the evidence already reports. Where the
+evidence is silent, say so in the rationale and score conservatively rather
+than guessing.
 
 --- OBSERVED MARKETPLACE EVIDENCE ---
 {evidence_summary}
 --- END EVIDENCE ---
 
-Research context:
+Research context (for framing only — NOT a source of demand numbers):
 - product_type: {product_type}
 - primary_keyword: {primary_keyword}
 - audience: {audience}
@@ -162,35 +172,34 @@ Research context:
 - recommended_concept: {recommended.get('name', '')}
 - concept_reason: {recommended.get('reason', '')}
 
-Scoring instructions:
-1. opportunity_score (0-100): Anchor to observed result count and demand signals.
-   Use observed Etsy result count and bestseller data as primary evidence.
-   Fill gaps with your knowledge of Etsy market trends.
+Scoring instructions (evidence-only):
+1. opportunity_score (0-100): Derive from the observed rank proxy, Etsy result
+   count, Google Trends interest, and bestseller/demand signals actually present
+   in the evidence. If the evidence shows no real signals, score conservatively.
    80-100 = very high (proven bestseller territory)
    60-79  = solid demand
    40-59  = moderate (worth testing)
    0-39   = weak (avoid)
 
-2. competition_score (0-100): Anchor to observed competitor count and saturation signals.
-   Higher = more competitive. If Etsy shows 100k+ results, that signals high competition.
-   Fill gaps with your knowledge of the niche.
+2. competition_score (0-100): Derive from observed result count, competitor
+   domains, and saturation signals in the evidence. Higher = more competitive.
 
-3. confidence_score (0-100): Reflect the quality of available evidence.
-   If real search data was available (sonar confidence=high/medium), score higher.
-   If only Bing proxy data, score medium.
-   If no real data, score lower.
+3. confidence_score (0-100): Reflect the quality/breadth of the observed
+   evidence only. High when Sonar reports high/medium confidence with a result
+   count; medium when only Etsy-index or Trends data is present; low when the
+   evidence reports no real signals.
 
-4. bestseller_flag: 1 if bestseller badges were actually observed, otherwise use your estimate.
-5. price_estimate: Use observed median price if available, otherwise estimate.
-6. review_count_estimate: Use observed avg_review_count if available.
-7. rating_estimate: Use observed avg_rating if available, otherwise estimate.
-8. risk_flags: Consider both observed competition signals and your market knowledge.
-9. rationale: 2-3 sentences explaining the decision, citing the observed evidence.
+4. bestseller_flag: 1 only if bestseller badges/mentions appear in the evidence.
+5. price_estimate: Use the observed median price if present; otherwise -1.
+6. review_count_estimate: Use observed avg_review_count if present; otherwise -1.
+7. rating_estimate: Use observed avg_rating if present; otherwise -1.
+8. risk_flags: Draw from observed competition/saturation signals in the evidence.
+9. rationale: 2-3 sentences citing the specific observed evidence you relied on.
 10. keyword: Copy primary_keyword exactly.
 11. niche: Describe the niche/audience in 3-7 words.
 12. marketplace: Return "etsy".
 
-Be honest and calibrated. Cite observed data in your rationale.
+Be honest and calibrated. Every score must trace back to the observed evidence.
 """
 
     response = requests.post(
@@ -242,10 +251,13 @@ def _override_scores_with_real_data(scores: dict, ms: MarketplaceSignals) -> dic
     """
     updated = dict(scores)
 
-    sonar = ms.sonar
-    bing  = ms.bing
+    sonar  = ms.sonar
+    trends = ms.trends
+    bing   = ms.etsy_index  # Layer 1 (a.k.a. ms.bing)
 
     # ── opportunity_score: use rank_proxy_value if derived from real data ─────
+    # rank_proxy is already computed by marketplace-first layer priority
+    # (sonar > trends > etsy_index), so blending it in respects that priority.
     if ms.rank_proxy_value is not None and ms.has_real_signals:
         # Blend: weight real signal 70%, LLM 30% (trust but don't hard-override)
         llm_opp = float(scores.get("opportunity_score", 50))
@@ -253,22 +265,27 @@ def _override_scores_with_real_data(scores: dict, ms: MarketplaceSignals) -> dic
             0.7 * ms.rank_proxy_value + 0.3 * llm_opp, 1
         )
 
-    # ── competition_score: anchor from sonar result count ─────────────────────
+    # ── competition_score: anchor by layer priority (sonar > etsy_index) ──────
     if sonar and sonar.fetch_ok and sonar.etsy_result_count > 0:
         import math
         count = sonar.etsy_result_count
-        # >500k results = very high competition (90+)
-        # 100k = high (70)
-        # 10k = moderate (50)
-        # 1k = low-moderate (35)
-        # <500 = low (20)
+        # >500k results = very high competition (90+); 100k = high (70);
+        # 10k = moderate (50); 1k = low-moderate (35); <500 = low (20)
         comp_from_count = min(90.0, (math.log10(max(1, count)) / 6.0) * 90)
         llm_comp = float(scores.get("competition_score", 50))
         updated["competition_score"] = round(
             0.7 * comp_from_count + 0.3 * llm_comp, 1
         )
+    elif bing and bing.fetch_ok and bing.non_etsy_competitor_count > 0:
+        # No sonar count: use observed competing (non-Etsy) domains as a mild
+        # saturation proxy. Capped so it never dominates the LLM estimate.
+        comp_from_domains = min(60.0, bing.non_etsy_competitor_count * 12.0)
+        llm_comp = float(scores.get("competition_score", 50))
+        updated["competition_score"] = round(
+            0.5 * comp_from_domains + 0.5 * llm_comp, 1
+        )
 
-    # ── confidence_score: boost based on real data quality ───────────────────
+    # ── confidence_score: boost by layer priority (sonar > trends > etsy) ─────
     if sonar and sonar.fetch_ok:
         conf_boost = {
             "high": 20,
@@ -280,8 +297,13 @@ def _override_scores_with_real_data(scores: dict, ms: MarketplaceSignals) -> dic
         updated["confidence_score"] = min(
             95.0, float(scores.get("confidence_score", 50)) + conf_boost
         )
+    elif trends and trends.fetch_ok and trends.avg_interest_3m > 0:
+        # Trends-only data: moderate confidence boost.
+        updated["confidence_score"] = min(
+            85.0, float(scores.get("confidence_score", 40)) + 12
+        )
     elif bing and bing.fetch_ok and bing.etsy_items_count > 0:
-        # Bing-only data: smaller confidence boost
+        # Etsy-index-only data: smaller confidence boost.
         updated["confidence_score"] = min(
             80.0, float(scores.get("confidence_score", 40)) + 10
         )
