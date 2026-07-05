@@ -7,6 +7,8 @@ ACTIVE_STATUSES = (
     "pending",
     "running_research",
     "research_completed",
+    "running_demand_validation",
+    "demand_rejected",
     "running_design",
     "awaiting_design_approval",
     "running_asset_generation",

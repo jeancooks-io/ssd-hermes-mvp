@@ -2,6 +2,7 @@ import json
 import time
 from bus import get_pending_events, mark_event_done, publish_event
 from agents.research_agent import handle_research
+from agents.demand_agent import handle_demand_validation
 from agents.design_agent import handle_design
 from task_utils import update_task_status
 from approval_utils import create_approval
@@ -48,9 +49,60 @@ def process_pending_events():
                 mark_event_done(event.id)
 
             elif event.event_type == "research.completed":
-                print(f"[Orchestrator] Research completed for task {event.task_id}")
+                # ── Demand-validation gate ────────────────────────────────────────
+                # research.completed now routes through demand validation instead of
+                # directly to design. The demand agent emits demand.validated or
+                # demand.rejected based on signal quality.
+                print(f"[Orchestrator] Research completed for task {event.task_id} — running demand validation")
+                update_task_status(event.task_id, "running_demand_validation")
+                handle_demand_validation(event)
+                mark_event_done(event.id)
+
+            elif event.event_type == "demand.validated":
+                # Demand approved — proceed to design using the research payload
+                # carried inside the demand.validated payload.
+                print(f"[Orchestrator] Demand validated for task {event.task_id} — running design")
                 update_task_status(event.task_id, "running_design")
-                handle_design(event)
+
+                demand_payload = (
+                    json.loads(event.payload)
+                    if isinstance(event.payload, str)
+                    else event.payload
+                )
+
+                # The demand.validated payload carries research_payload so design
+                # agent has full research context without an extra DB query.
+                # Reconstruct a minimal event-like object the design agent expects.
+                research_payload = demand_payload.get("research_payload", {})
+                if not research_payload:
+                    # Fallback: recover from the stored research.completed event
+                    research_payload = _latest_event_payload(event.task_id, "research.completed")
+
+                # Build a synthetic event wrapper with the research payload so
+                # handle_design() receives data in the format it expects.
+                class _SyntheticEvent:
+                    def __init__(self, task_id, payload):
+                        self.task_id = task_id
+                        self.payload = json.dumps(payload) if isinstance(payload, dict) else payload
+
+                synthetic_event = _SyntheticEvent(event.task_id, research_payload)
+                handle_design(synthetic_event)
+                mark_event_done(event.id)
+
+            elif event.event_type == "demand.rejected":
+                # Demand rejected — log and stop this task. No design will run.
+                demand_payload = (
+                    json.loads(event.payload)
+                    if isinstance(event.payload, str)
+                    else event.payload
+                )
+                outcome = demand_payload.get("outcome", "rejected")
+                rationale = demand_payload.get("rationale", "")
+                print(
+                    f"[Orchestrator] Demand rejected for task {event.task_id} | "
+                    f"outcome={outcome} | {rationale}"
+                )
+                update_task_status(event.task_id, "demand_rejected")
                 mark_event_done(event.id)
 
             elif event.event_type == "design.completed":
