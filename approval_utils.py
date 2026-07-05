@@ -3,6 +3,13 @@ from models import Approval
 
 
 def create_approval(task_id, approval_type):
+    if task_id is None:
+        print(
+            f"[approval_utils] WARNING: create_approval called with task_id=None "
+            f"(approval_type={approval_type}). Skipping — no approval row created for null task."
+        )
+        return None
+
     db = SessionLocal()
 
     approval = Approval(
