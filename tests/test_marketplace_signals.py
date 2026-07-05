@@ -745,14 +745,18 @@ def test_rank_proxy_is_real_property():
     ms.rank_proxy_value = None
     ms.rank_proxy_label = "no_real_signal_available"
     assert ms.rank_proxy_is_real is False
-    # Real: sonar / trends / etsy-derived labels with a value → real.
+    # Real: sonar / etsy-derived labels with a value → real.
     for label in (
         "sonar_etsy_result_count_10000_normalized_log10",
-        "google_trends_avg_interest_3m_50.0_rising",
         "etsy_index_market_2_items_4",
     ):
         ms = _ms_with(rank=70.0, label=label)
         assert ms.rank_proxy_is_real is True, label
+    # Real: trends-derived label with avg interest above the floor → real
+    # (a Trends label additionally requires the interest floor; see Task 5).
+    ms = _ms_with(rank=70.0, trends=_ok_trends(avg=50.0),
+                  label="google_trends_avg_interest_3m_50.0_rising")
+    assert ms.rank_proxy_is_real is True
     print("  ✓ test_rank_proxy_is_real_property")
 
 
@@ -861,6 +865,76 @@ def test_etsy_link_filter_accepts_etsy_items():
     assert sig.etsy_market_pages == 2   # only the two /market/ links
     assert sig.etsy_listing_urls == 1
     print("  ✓ test_etsy_link_filter_accepts_etsy_items")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 8c. Trends interest floor (Task 5) — Trends-only rank_proxy must clear a
+#     minimum avg_interest_3m to be treated as real marketplace evidence.
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_trends_below_floor_not_treated_as_real():
+    ms = _ms_with(
+        rank=1.7,
+        trends=_ok_trends(avg=2.05, direction="stable"),
+        label="google_trends_avg_interest_3m_2.05_stable",
+    )
+    assert ms.rank_proxy_is_real is False
+    print("  ✓ test_trends_below_floor_not_treated_as_real")
+
+
+def test_trends_at_floor_treated_as_real():
+    ms = _ms_with(
+        rank=17.0,
+        trends=_ok_trends(avg=float(mps.TRENDS_MIN_REAL_INTEREST), direction="stable"),
+        label=f"google_trends_avg_interest_3m_{float(mps.TRENDS_MIN_REAL_INTEREST)}_stable",
+    )
+    assert ms.rank_proxy_is_real is True
+    print("  ✓ test_trends_at_floor_treated_as_real")
+
+
+def test_trends_above_floor_treated_as_real():
+    ms = _ms_with(
+        rank=31.8,
+        trends=_ok_trends(avg=43.34, direction="declining"),
+        label="google_trends_avg_interest_3m_43.34_declining",
+    )
+    assert ms.rank_proxy_is_real is True
+    print("  ✓ test_trends_above_floor_treated_as_real")
+
+
+def test_sonar_label_unaffected_by_trends_floor():
+    # Sonar-derived label does not start with google_trends_ → floor never applies,
+    # even when a low-interest trends object is present.
+    ms = _ms_with(
+        rank=80.0,
+        trends=_ok_trends(avg=1.0, direction="stable"),
+        label="sonar_etsy_result_count_12000",
+    )
+    assert ms.rank_proxy_is_real is True
+    print("  ✓ test_sonar_label_unaffected_by_trends_floor")
+
+
+def test_etsy_index_label_unaffected_by_trends_floor():
+    ms = _ms_with(
+        rank=45.0,
+        trends=_ok_trends(avg=1.0, direction="stable"),
+        label="etsy_index_market_2_items_5",
+    )
+    assert ms.rank_proxy_is_real is True
+    print("  ✓ test_etsy_index_label_unaffected_by_trends_floor")
+
+
+def test_task4_degraded_fallback_still_works():
+    ms = _ms_with(rank=15.0, label="etsy_index_no_results_weak_signal")
+    assert ms.rank_proxy_is_real is False
+    print("  ✓ test_task4_degraded_fallback_still_works")
+
+
+def test_trends_floor_constant_is_configurable():
+    # Module-level, env-configurable constant (do not hardcode its value here).
+    assert isinstance(mps.TRENDS_MIN_REAL_INTEREST, int)
+    assert mps.TRENDS_MIN_REAL_INTEREST >= 1
+    print("  ✓ test_trends_floor_constant_is_configurable")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1099,6 +1173,14 @@ if __name__ == "__main__":
         test_confidence_boosted_when_trends_available,
         test_etsy_link_filter_rejects_non_etsy_items,
         test_etsy_link_filter_accepts_etsy_items,
+        # 8c. Trends interest floor (Task 5)
+        test_trends_below_floor_not_treated_as_real,
+        test_trends_at_floor_treated_as_real,
+        test_trends_above_floor_treated_as_real,
+        test_sonar_label_unaffected_by_trends_floor,
+        test_etsy_index_label_unaffected_by_trends_floor,
+        test_task4_degraded_fallback_still_works,
+        test_trends_floor_constant_is_configurable,
         # 9. Evidence summary
         test_evidence_summary_includes_all_layers,
         test_evidence_summary_reports_failed_layers,
