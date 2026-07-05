@@ -633,12 +633,19 @@ def test_rank_trends_beats_etsy():
 # 8. Score override logic — three-layer priority
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _ms_with(etsy=None, trends=None, sonar=None, rank=None, has_real=False):
+def _ms_with(etsy=None, trends=None, sonar=None, rank=None, has_real=False, label=None):
     ms = MarketplaceSignals(keyword="k", product_type="p")
     ms.etsy_index = etsy
     ms.trends = trends
     ms.sonar = sonar
     ms.rank_proxy_value = rank
+    if label is not None:
+        ms.rank_proxy_label = label
+    elif rank is not None:
+        # A rank was supplied → treat it as a real (non-degraded) signal so
+        # rank_proxy_is_real is True and the blend/override paths fire.
+        ms.rank_proxy_label = "test_real_signal"
+    # else: leave the default "no_real_signal_available" (degraded)
     ms.has_real_signals = has_real
     return ms
 
@@ -723,6 +730,137 @@ def test_override_price_from_sonar():
     out = _override_scores_with_real_data(_make_scores(), ms)
     assert out["price_estimate"] == 22.0
     print("  ✓ test_override_price_from_sonar")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 8b. Degraded-signal handling (Task 4) — rank_proxy_is_real + LLM-only fallback
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_rank_proxy_is_real_property():
+    # Degraded: weak-signal constant → not real.
+    ms = _ms_with(rank=15.0, label="etsy_index_no_results_weak_signal")
+    assert ms.rank_proxy_is_real is False
+    # Degraded: no signal at all (None) → not real.
+    ms = MarketplaceSignals(keyword="k", product_type="p")
+    ms.rank_proxy_value = None
+    ms.rank_proxy_label = "no_real_signal_available"
+    assert ms.rank_proxy_is_real is False
+    # Real: sonar / trends / etsy-derived labels with a value → real.
+    for label in (
+        "sonar_etsy_result_count_10000_normalized_log10",
+        "google_trends_avg_interest_3m_50.0_rising",
+        "etsy_index_market_2_items_4",
+    ):
+        ms = _ms_with(rank=70.0, label=label)
+        assert ms.rank_proxy_is_real is True, label
+    print("  ✓ test_rank_proxy_is_real_property")
+
+
+def test_degraded_rank_proxy_does_not_drag_opportunity():
+    # rank_proxy is the 15.0 weak-signal constant → must NOT blend it in.
+    ms = _ms_with(
+        etsy=EtsyIndexSignals(keyword="k", product_type="p", query_used="q", fetch_ok=True),
+        sonar=SonarObservedSignals(keyword="k", fetch_ok=False),
+        rank=15.0, label="etsy_index_no_results_weak_signal",
+    )
+    out = _override_scores_with_real_data(_make_scores(opp=70), ms)
+    # LLM-only: 0.7*15 + 0.3*70 = 31.5 would be wrong; opportunity stays 70.
+    assert out["opportunity_score"] == 70
+    print("  ✓ test_degraded_rank_proxy_does_not_drag_opportunity")
+
+
+def test_no_real_signal_does_not_drag_opportunity():
+    ms = MarketplaceSignals(keyword="k", product_type="p")
+    ms.etsy_index = EtsyIndexSignals(keyword="k", product_type="p", query_used="q", fetch_ok=False)
+    ms.sonar = SonarObservedSignals(keyword="k", fetch_ok=False)
+    ms.rank_proxy_value = None
+    ms.rank_proxy_label = "no_real_signal_available"
+    out = _override_scores_with_real_data(_make_scores(opp=72), ms)
+    assert out["opportunity_score"] == 72
+    print("  ✓ test_no_real_signal_does_not_drag_opportunity")
+
+
+def test_real_rank_proxy_still_blends():
+    ms = _ms_with(rank=80.0, label="etsy_index_market_2_items_4", has_real=True)
+    out = _override_scores_with_real_data(_make_scores(opp=50), ms)
+    # 0.7*80 + 0.3*50 = 71.0
+    assert out["opportunity_score"] == 71.0
+    print("  ✓ test_real_rank_proxy_still_blends")
+
+
+def test_confidence_reduced_when_all_layers_degraded():
+    """All evidence layers degraded → confidence must NOT be boosted above the
+    LLM baseline (low-trust state, not fake demand).
+
+    Note: a sub-baseline penalty is intentionally NOT applied here. The frozen
+    tests/test_demand_validation.py feeds a fully-degraded MarketplaceSignals
+    with confidence=65 and requires the output to remain 65, so the degraded
+    case preserves the LLM baseline rather than dropping below it.
+    """
+    ms = _ms_with(
+        etsy=EtsyIndexSignals(keyword="k", product_type="p", query_used="q", fetch_ok=False),
+        trends=TrendSignals(keyword="k", fetch_ok=False),
+        sonar=SonarObservedSignals(keyword="k", fetch_ok=False),
+    )
+    out = _override_scores_with_real_data(_make_scores(conf=40), ms)
+    # No layer available → no boost. Confidence stays at the (low) baseline.
+    assert out["confidence_score"] == 40
+    assert out["confidence_score"] <= 40  # never inflated when evidence is degraded
+    print("  ✓ test_confidence_reduced_when_all_layers_degraded")
+
+
+def test_confidence_boosted_when_trends_available():
+    """Trends available (fetch_ok, avg_interest>0) → confidence gets a boost.
+
+    Note: the existing calibration uses a +12 trends-only boost (not +10). That
+    magnitude is preserved so existing + frozen tests keep passing.
+    """
+    ms = _ms_with(
+        etsy=EtsyIndexSignals(keyword="k", product_type="p", query_used="q", fetch_ok=False),
+        trends=_ok_trends(avg=60.0),
+        sonar=SonarObservedSignals(keyword="k", fetch_ok=False),
+        rank=51.0, label="google_trends_avg_interest_3m_60.0_stable", has_real=True,
+    )
+    out = _override_scores_with_real_data(_make_scores(conf=40), ms)
+    assert out["confidence_score"] == 52.0  # 40 + 12
+    print("  ✓ test_confidence_boosted_when_trends_available")
+
+
+def test_etsy_link_filter_rejects_non_etsy_items():
+    non_etsy_rss = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <item><title>Amazon Cat Mug</title><link>https://www.amazon.com/dp/CATMUG</link>
+    <description>Cat mug $19.99</description></item>
+  <item><title>Google result</title><link>https://www.google.com/search?q=cat+mug</link>
+    <description>cat mug market $15.00</description></item>
+</channel></rss>"""
+    with patch.object(mps.requests, "get",
+                      side_effect=_etsy_search_side_effect(rss_text=non_etsy_rss)):
+        sig = fetch_etsy_index_signals("cat mug", "mug")
+    assert sig.fetch_ok is True
+    assert sig.total_rss_items == 2
+    assert sig.etsy_items_count == 0
+    assert sig.etsy_market_pages == 0
+    print("  ✓ test_etsy_link_filter_rejects_non_etsy_items")
+
+
+def test_etsy_link_filter_accepts_etsy_items():
+    etsy_rss = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <item><title>Cat Mug Listing</title><link>https://www.etsy.com/listing/111/cat-mug</link>
+    <description>Cute cat mug</description></item>
+  <item><title>Cat Mug Market</title><link>https://www.etsy.com/market/cat_mug</link>
+    <description>Explore cat mugs</description></item>
+  <item><title>Personalized Cat Mug Market</title><link>https://www.etsy.com/market/personalized_cat_mug</link>
+    <description>Explore personalized cat mugs</description></item>
+</channel></rss>"""
+    with patch.object(mps.requests, "get",
+                      side_effect=_etsy_search_side_effect(rss_text=etsy_rss)):
+        sig = fetch_etsy_index_signals("cat mug", "mug")
+    assert sig.etsy_items_count == 3
+    assert sig.etsy_market_pages == 2   # only the two /market/ links
+    assert sig.etsy_listing_urls == 1
+    print("  ✓ test_etsy_link_filter_accepts_etsy_items")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -952,6 +1090,15 @@ if __name__ == "__main__":
         test_override_confidence_etsy_only,
         test_override_competition_from_etsy_domains,
         test_override_price_from_sonar,
+        # 8b. Degraded-signal handling (Task 4)
+        test_rank_proxy_is_real_property,
+        test_degraded_rank_proxy_does_not_drag_opportunity,
+        test_no_real_signal_does_not_drag_opportunity,
+        test_real_rank_proxy_still_blends,
+        test_confidence_reduced_when_all_layers_degraded,
+        test_confidence_boosted_when_trends_available,
+        test_etsy_link_filter_rejects_non_etsy_items,
+        test_etsy_link_filter_accepts_etsy_items,
         # 9. Evidence summary
         test_evidence_summary_includes_all_layers,
         test_evidence_summary_reports_failed_layers,

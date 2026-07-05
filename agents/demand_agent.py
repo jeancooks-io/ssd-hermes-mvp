@@ -255,35 +255,38 @@ def _override_scores_with_real_data(scores: dict, ms: MarketplaceSignals) -> dic
     trends = ms.trends
     bing   = ms.etsy_index  # Layer 1 (a.k.a. ms.bing)
 
-    # ── opportunity_score: use rank_proxy_value if derived from real data ─────
-    # rank_proxy is already computed by marketplace-first layer priority
-    # (sonar > trends > etsy_index), so blending it in respects that priority.
-    if ms.rank_proxy_value is not None and ms.has_real_signals:
+    # ── opportunity_score + competition_score: only anchor to rank_proxy when ─
+    # it reflects REAL observed evidence. A degraded rank_proxy (the 15.0
+    # weak-signal constant or the None no-signal case) means "no reliable
+    # evidence", NOT "weak demand" — blending it in would drag opportunity below
+    # the approval gate and silently reject every query. In that case we fall
+    # back to the LLM opportunity/competition judgement instead.
+    if ms.rank_proxy_is_real:
         # Blend: weight real signal 70%, LLM 30% (trust but don't hard-override)
         llm_opp = float(scores.get("opportunity_score", 50))
         updated["opportunity_score"] = round(
             0.7 * ms.rank_proxy_value + 0.3 * llm_opp, 1
         )
 
-    # ── competition_score: anchor by layer priority (sonar > etsy_index) ──────
-    if sonar and sonar.fetch_ok and sonar.etsy_result_count > 0:
-        import math
-        count = sonar.etsy_result_count
-        # >500k results = very high competition (90+); 100k = high (70);
-        # 10k = moderate (50); 1k = low-moderate (35); <500 = low (20)
-        comp_from_count = min(90.0, (math.log10(max(1, count)) / 6.0) * 90)
-        llm_comp = float(scores.get("competition_score", 50))
-        updated["competition_score"] = round(
-            0.7 * comp_from_count + 0.3 * llm_comp, 1
-        )
-    elif bing and bing.fetch_ok and bing.non_etsy_competitor_count > 0:
-        # No sonar count: use observed competing (non-Etsy) domains as a mild
-        # saturation proxy. Capped so it never dominates the LLM estimate.
-        comp_from_domains = min(60.0, bing.non_etsy_competitor_count * 12.0)
-        llm_comp = float(scores.get("competition_score", 50))
-        updated["competition_score"] = round(
-            0.5 * comp_from_domains + 0.5 * llm_comp, 1
-        )
+        # competition_score: anchor by layer priority (sonar > etsy_index)
+        if sonar and sonar.fetch_ok and sonar.etsy_result_count > 0:
+            import math
+            count = sonar.etsy_result_count
+            # >500k results = very high competition (90+); 100k = high (70);
+            # 10k = moderate (50); 1k = low-moderate (35); <500 = low (20)
+            comp_from_count = min(90.0, (math.log10(max(1, count)) / 6.0) * 90)
+            llm_comp = float(scores.get("competition_score", 50))
+            updated["competition_score"] = round(
+                0.7 * comp_from_count + 0.3 * llm_comp, 1
+            )
+        elif bing and bing.fetch_ok and bing.non_etsy_competitor_count > 0:
+            # No sonar count: use observed competing (non-Etsy) domains as a mild
+            # saturation proxy. Capped so it never dominates the LLM estimate.
+            comp_from_domains = min(60.0, bing.non_etsy_competitor_count * 12.0)
+            llm_comp = float(scores.get("competition_score", 50))
+            updated["competition_score"] = round(
+                0.5 * comp_from_domains + 0.5 * llm_comp, 1
+            )
 
     # ── confidence_score: boost by layer priority (sonar > trends > etsy) ─────
     if sonar and sonar.fetch_ok:
