@@ -40,6 +40,7 @@ from init_db import init_db
 # Create all tables in the test DB once.
 Base.metadata.create_all(bind=engine)
 
+from services.marketplace_signals import MarketplaceSignals, BingRSSSignals, SonarObservedSignals
 from agents.demand_agent import (
     _determine_outcome,
     _trend_direction,
@@ -82,6 +83,26 @@ def _iso(days_ago=0):
     """ISO timestamp, optionally shifted backward by days_ago days."""
     ts = datetime.now(timezone.utc) - timedelta(days=days_ago)
     return ts.isoformat()
+
+
+def _null_ms() -> MarketplaceSignals:
+    """Return a MarketplaceSignals with no real data (LLM-only fallback).
+
+    Used by snapshot unit-tests that pre-date Task-2 real-signal integration
+    and want rank_proxy to fall back to scores['opportunity_score'].
+    """
+    bing = BingRSSSignals(
+        keyword="test", product_type="test", query_used="test",
+        fetch_ok=False, fetch_error="test"
+    )
+    sonar = SonarObservedSignals(keyword="test", fetch_ok=False)
+    ms = MarketplaceSignals(keyword="test", product_type="test")
+    ms.bing = bing
+    ms.sonar = sonar
+    ms.has_real_signals = False
+    ms.rank_proxy_value = None
+    ms.rank_proxy_label = "no_real_signal_available"
+    return ms
 
 
 def _clean_db():
@@ -207,13 +228,13 @@ def test_snapshots_accumulate_across_runs():
         db, None, "cat mug", "mug", "cat lovers", "etsy",
         scores1, "approved_for_design", "r1", [], scores1, _iso(5)
     )
-    _insert_rank_snapshot(db, "cat mug", "mug", "cat lovers", "etsy", scores1, sig1, _iso(5))
+    _insert_rank_snapshot(db, "cat mug", "mug", "cat lovers", "etsy", scores1, _null_ms(), sig1, _iso(5))
 
     sig2 = _insert_demand_signal(
         db, None, "cat mug", "mug", "cat lovers", "etsy",
         scores2, "approved_for_design", "r2", [], scores2, _iso(0)
     )
-    _insert_rank_snapshot(db, "cat mug", "mug", "cat lovers", "etsy", scores2, sig2, _iso(0))
+    _insert_rank_snapshot(db, "cat mug", "mug", "cat lovers", "etsy", scores2, _null_ms(), sig2, _iso(0))
 
     db.commit()
 
@@ -237,7 +258,7 @@ def test_snapshots_ordered_oldest_first():
             db, None, "dog poster", "poster", "dog fans", "etsy",
             scores, "approved_for_design", "r", [], scores, _iso(days_ago)
         )
-        _insert_rank_snapshot(db, "dog poster", "poster", "dog fans", "etsy", scores, sig_id, _iso(days_ago))
+        _insert_rank_snapshot(db, "dog poster", "poster", "dog fans", "etsy", scores, _null_ms(), sig_id, _iso(days_ago))
 
     db.commit()
 
@@ -262,7 +283,7 @@ def test_snapshots_separate_keys_isolated():
             db, None, kw, "mug", "pet lovers", "etsy",
             scores, "approved_for_design", "r", [], scores, _iso(0)
         )
-        _insert_rank_snapshot(db, kw, "mug", "pet lovers", "etsy", scores, sig_id, _iso(0))
+        _insert_rank_snapshot(db, kw, "mug", "pet lovers", "etsy", scores, _null_ms(), sig_id, _iso(0))
 
     db.commit()
 
@@ -287,7 +308,7 @@ def test_demand_signal_links_to_snapshot():
         db, None, "plant tote", "tote", "plant moms", "etsy",
         scores, "approved_for_design", "r", [], scores, _iso(0)
     )
-    _insert_rank_snapshot(db, "plant tote", "tote", "plant moms", "etsy", scores, sig_id, _iso(0))
+    _insert_rank_snapshot(db, "plant tote", "tote", "plant moms", "etsy", scores, _null_ms(), sig_id, _iso(0))
     db.commit()
 
     snap = db.query(DemandRankSnapshot).filter(
@@ -320,7 +341,7 @@ def test_pruning_removes_old_weak_snapshots():
             scores, "rejected_low_demand", "r", [], scores,
             _iso(DEMAND_RETENTION_DAYS + 10 + i)  # older than retention window
         )
-        _insert_rank_snapshot(db, *KEY, scores, sig_id, _iso(DEMAND_RETENTION_DAYS + 10 + i))
+        _insert_rank_snapshot(db, *KEY, scores, _null_ms(), sig_id, _iso(DEMAND_RETENTION_DAYS + 10 + i))
 
     # 1 recent strong snapshot (today)
     strong = _make_scores(opp=75)
@@ -328,7 +349,7 @@ def test_pruning_removes_old_weak_snapshots():
         db, None, *KEY,
         strong, "approved_for_design", "r", [], strong, _iso(0)
     )
-    _insert_rank_snapshot(db, *KEY, strong, sig_recent, _iso(0))
+    _insert_rank_snapshot(db, *KEY, strong, _null_ms(), sig_recent, _iso(0))
     db.commit()
 
     before = db.query(DemandRankSnapshot).filter(
@@ -377,7 +398,7 @@ def test_pruning_keeps_recent_snapshots():
             scores, "rejected_low_demand", "r", [], scores,
             _iso(i)  # today, 1 day ago, 2 days ago — all recent
         )
-        _insert_rank_snapshot(db, *KEY, scores, sig_id, _iso(i))
+        _insert_rank_snapshot(db, *KEY, scores, _null_ms(), sig_id, _iso(i))
 
     db.commit()
 
@@ -409,7 +430,7 @@ def test_pruning_always_keeps_most_recent():
         scores, "rejected_low_demand", "r", [], scores,
         _iso(DEMAND_RETENTION_DAYS + 20)
     )
-    _insert_rank_snapshot(db, *KEY, scores, sig_id, _iso(DEMAND_RETENTION_DAYS + 20))
+    _insert_rank_snapshot(db, *KEY, scores, _null_ms(), sig_id, _iso(DEMAND_RETENTION_DAYS + 20))
     db.commit()
 
     pruned = prune_weak_snapshots(db, *KEY)
@@ -440,7 +461,7 @@ def test_pruning_always_keeps_best_ranked():
         best_scores, "approved_for_design", "r", [], best_scores,
         _iso(DEMAND_RETENTION_DAYS + 60)
     )
-    _insert_rank_snapshot(db, *KEY, best_scores, sig_best, _iso(DEMAND_RETENTION_DAYS + 60))
+    _insert_rank_snapshot(db, *KEY, best_scores, _null_ms(), sig_best, _iso(DEMAND_RETENTION_DAYS + 60))
 
     # Insert weaker old snapshots
     for i in range(2):
@@ -450,7 +471,7 @@ def test_pruning_always_keeps_best_ranked():
             weak_scores, "rejected_low_demand", "r", [], weak_scores,
             _iso(DEMAND_RETENTION_DAYS + 30 + i)
         )
-        _insert_rank_snapshot(db, *KEY, weak_scores, sig_id, _iso(DEMAND_RETENTION_DAYS + 30 + i))
+        _insert_rank_snapshot(db, *KEY, weak_scores, _null_ms(), sig_id, _iso(DEMAND_RETENTION_DAYS + 30 + i))
 
     # Recent snapshot (today) — will be most-recent anchor
     recent_scores = _make_scores(opp=55)
@@ -458,7 +479,7 @@ def test_pruning_always_keeps_best_ranked():
         db, None, *KEY,
         recent_scores, "approved_for_design", "r", [], recent_scores, _iso(0)
     )
-    _insert_rank_snapshot(db, *KEY, recent_scores, sig_recent, _iso(0))
+    _insert_rank_snapshot(db, *KEY, recent_scores, _null_ms(), sig_recent, _iso(0))
     db.commit()
 
     prune_weak_snapshots(db, *KEY)
@@ -503,7 +524,8 @@ def test_weak_demand_emits_rejected_event():
     weak_scores["keyword"] = "generic stuff"
     weak_scores["niche"] = "generic audience"
 
-    with patch("agents.demand_agent._call_demand_scorer", return_value=weak_scores):
+    with patch("agents.demand_agent.capture_marketplace_signals", return_value=_null_ms()), \
+         patch("agents.demand_agent._call_synthesis_scorer", return_value=weak_scores):
         # Use a dummy task_id that won't exist in tasks table; FK is nullable
         evt = _make_research_event(task_id=None)
         handle_demand_validation(evt)
@@ -536,7 +558,8 @@ def test_weak_demand_does_not_proceed_to_design():
     weak_scores["keyword"] = "generic stuff"
     weak_scores["niche"] = "generic audience"
 
-    with patch("agents.demand_agent._call_demand_scorer", return_value=weak_scores):
+    with patch("agents.demand_agent.capture_marketplace_signals", return_value=_null_ms()), \
+         patch("agents.demand_agent._call_synthesis_scorer", return_value=weak_scores):
         evt = _make_research_event(task_id=None)
         handle_demand_validation(evt)
 
@@ -595,7 +618,8 @@ def test_strong_demand_emits_validated_event():
     strong_scores["keyword"] = "funny cat sticker"
     strong_scores["niche"] = "cat lovers gift buyers"
 
-    with patch("agents.demand_agent._call_demand_scorer", return_value=strong_scores):
+    with patch("agents.demand_agent.capture_marketplace_signals", return_value=_null_ms()), \
+         patch("agents.demand_agent._call_synthesis_scorer", return_value=strong_scores):
         evt = _make_research_event(task_id=None, keyword="funny cat sticker")
         handle_demand_validation(evt)
 
@@ -625,7 +649,8 @@ def test_demand_validated_carries_research_payload():
     strong_scores["keyword"] = "motivational poster"
     strong_scores["niche"] = "home office decor buyers"
 
-    with patch("agents.demand_agent._call_demand_scorer", return_value=strong_scores):
+    with patch("agents.demand_agent.capture_marketplace_signals", return_value=_null_ms()), \
+         patch("agents.demand_agent._call_synthesis_scorer", return_value=strong_scores):
         evt = _make_research_event(task_id=None, product_type="poster",
                                    keyword="motivational poster")
         handle_demand_validation(evt)
@@ -656,7 +681,8 @@ def test_demand_signal_persisted_on_approved():
     strong_scores["keyword"] = "plant lover mug"
     strong_scores["niche"] = "plant moms gifts"
 
-    with patch("agents.demand_agent._call_demand_scorer", return_value=strong_scores):
+    with patch("agents.demand_agent.capture_marketplace_signals", return_value=_null_ms()), \
+         patch("agents.demand_agent._call_synthesis_scorer", return_value=strong_scores):
         evt = _make_research_event(task_id=None, keyword="plant lover mug")
         handle_demand_validation(evt)
 
@@ -680,7 +706,8 @@ def test_demand_signal_persisted_on_rejected():
     weak_scores["keyword"] = "boring generic thing"
     weak_scores["niche"] = "nobody specific"
 
-    with patch("agents.demand_agent._call_demand_scorer", return_value=weak_scores):
+    with patch("agents.demand_agent.capture_marketplace_signals", return_value=_null_ms()), \
+         patch("agents.demand_agent._call_synthesis_scorer", return_value=weak_scores):
         evt = _make_research_event(task_id=None, keyword="boring generic thing")
         handle_demand_validation(evt)
 
@@ -701,7 +728,8 @@ def test_rank_snapshot_persisted_on_any_outcome():
         scores = _make_scores(opp=opp)
         scores["keyword"] = kw
         scores["niche"] = "test niche"
-        with patch("agents.demand_agent._call_demand_scorer", return_value=scores):
+        with patch("agents.demand_agent.capture_marketplace_signals", return_value=_null_ms()), \
+         patch("agents.demand_agent._call_synthesis_scorer", return_value=scores):
             evt = _make_research_event(task_id=None, keyword=kw)
             handle_demand_validation(evt)
 
@@ -725,7 +753,8 @@ def test_rank_proxy_label_is_set():
     scores["keyword"] = "labeled keyword test"
     scores["niche"] = "label test niche"
 
-    with patch("agents.demand_agent._call_demand_scorer", return_value=scores):
+    with patch("agents.demand_agent.capture_marketplace_signals", return_value=_null_ms()), \
+         patch("agents.demand_agent._call_synthesis_scorer", return_value=scores):
         evt = _make_research_event(task_id=None, keyword="labeled keyword test")
         handle_demand_validation(evt)
 
@@ -747,7 +776,8 @@ def test_trend_included_in_validated_payload():
     strong_scores["keyword"] = "trend test kw"
     strong_scores["niche"] = "trend niche"
 
-    with patch("agents.demand_agent._call_demand_scorer", return_value=strong_scores):
+    with patch("agents.demand_agent.capture_marketplace_signals", return_value=_null_ms()), \
+         patch("agents.demand_agent._call_synthesis_scorer", return_value=strong_scores):
         evt = _make_research_event(task_id=None, keyword="trend test kw")
         handle_demand_validation(evt)
 
