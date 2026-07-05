@@ -15,7 +15,7 @@ What this does (in order):
   2.  Create task + emit pipeline.start  (product_type=stickers)
   3.  Run orchestrator until design.completed (research + design via live API)
   4.  Simulate /approve_design  (Telegram equivalent)
-  5.  Run orchestrator  →  asset.created  (stub asset generation)
+  5.  Run orchestrator  →  asset.created  (real Pillow merch asset generation)
   6.  Run orchestrator  →  listing.draft.requested  →  listing.draft.created
   7.  Run orchestrator  →  listing_draft approval row + awaiting_listing_approval
   8.  Simulate /review_listing
@@ -312,7 +312,7 @@ print(f"  Emitted design.approved for task {task_id}")
 # ─── STAGE 5: Asset generation ───────────────────────────────────────────────
 print()
 print("=" * 60)
-print("STAGE 5: Asset generation (stub placeholder)")
+print("STAGE 5: Asset generation (real Pillow merch asset)")
 print("=" * 60)
 
 run_orch("design.approved → asset.created")
@@ -332,6 +332,29 @@ image_path = ac_payload.get("image_path", "")
 print(f"  asset_id   : {asset_id}")
 print(f"  image_path : {image_path}")
 print(f"  file exists: {Path(image_path).exists() if image_path else False}")
+
+# ─── ASSET QUALITY: real merch graphic (not a stub) ──────────────────────────
+# See services/asset_generator.py. A stub/empty PNG would be a few hundred
+# bytes and 1x1; a real merch asset is a large RGBA graphic.
+# (Additional unit-level checks live in tests/test_asset_generator.py.)
+asset_file = Path(image_path) if image_path else None
+check("6a. asset file exists on disk",
+      bool(asset_file and asset_file.exists()),
+      str(asset_file))
+
+asset_size = asset_file.stat().st_size if (asset_file and asset_file.exists()) else 0
+check("6b. asset file size > 50KB (not a stub)",
+      asset_size > 50 * 1024,
+      f"{asset_size} bytes")
+
+from PIL import Image as _PILImage
+_img = _PILImage.open(asset_file)
+check("6c. asset dimensions >= 1000x1000",
+      _img.size[0] >= 1000 and _img.size[1] >= 1000,
+      f"{_img.size[0]}x{_img.size[1]}")
+check("6d. asset mode is RGBA (transparency preserved)",
+      _img.mode == "RGBA",
+      _img.mode)
 
 
 # ─── STAGE 6+7: Listing draft generation + approval gate ─────────────────────
