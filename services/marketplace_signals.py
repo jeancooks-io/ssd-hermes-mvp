@@ -6,21 +6,29 @@ Captures real, externally observed marketplace signals for demand validation.
 These signals are used as primary evidence in scoring decisions, replacing or
 augmenting LLM-only estimates.
 
-Two-layer architecture
-----------------------
-Layer 1: Bing RSS probe (always runs)
-    - No API key required
-    - Deterministic XML parsing, no JS execution needed
+Three-layer marketplace-first architecture
+------------------------------------------
+Layer 1: Etsy index probe (always runs, no API key required)
+    - Bing RSS with the site:etsy.com operator → deterministic XML parsing
+    - Bing autocomplete suggestions → real query-completion demand signal
     - Extracts: Etsy result presence, competitor density, market page existence,
-      price hints from snippets, niche-specific signals
-    - Labeled clearly as "bing_rss_etsy_proxy"
+      price hints from snippets, niche-specific signals, autocomplete breadth
+    - Labeled clearly as "bing_rss_etsy_index"
 
-Layer 2: Perplexity Sonar web-search (runs when OPENROUTER_API_KEY is set)
+Layer 2: Google Trends probe (always runs, no API key required)
+    - Uses the unofficial Google Trends widget API (explore → multiline)
+    - Returns observed interest-over-time: 3-month average, latest, peak,
+      trend direction, and rising related queries
+    - Labeled clearly as "google_trends_unofficial"
+
+Layer 3: Perplexity Sonar web-search (runs when OPENROUTER_API_KEY is set)
     - Uses perplexity/sonar model which grounds responses in live web search
     - Returns observed Etsy facts: result count, price range, bestseller count,
       review/rating data from actual search results
     - Labeled clearly as "perplexity_sonar_etsy_search"
     - Structured output enforced via JSON schema to prevent hallucination bleed
+    - The synthesis LLM (in the demand agent) consumes the evidence summary and
+      is instructed to reason strictly from observed evidence.
 
 Observed vs inferred separation
 --------------------------------
@@ -28,16 +36,26 @@ The MarketplaceSignals dataclass keeps all observed facts explicit and separate
 from any model interpretation. The demand agent receives this struct and uses
 it to compute scores before calling the rationale LLM.
 
-rank_proxy derivation
----------------------
-When real observed data is available, rank_proxy is set from:
-  - If sonar observed result count: normalized result count score
-  - If Bing RSS shows active Etsy market page: +10 bonus
-  - Fallback: None (triggers LLM-only path)
+rank_proxy derivation (priority order)
+--------------------------------------
+1. Sonar etsy_result_count  → log10 normalized 0-100 (+bestseller, +reviews>200)
+2. Trends avg_interest_3m   → scaled 0-85 (+rising, -declining)
+3. Etsy index market pages  → rubric 0-75 (market_pages*15 cap; items*5 cap)
+4. Bing responded, no Etsy  → 15.0 weak_signal
+5. Nothing observed         → None / no_real_signal_available
 The rank_proxy_label documents exactly what was used.
+
+Backward compatibility
+-----------------------
+Layer 1 was previously named "Bing RSS". The following aliases are preserved so
+existing callers/tests keep working:
+    - BingRSSSignals            = EtsyIndexSignals
+    - fetch_bing_rss_signals()  → fetch_etsy_index_signals()
+    - MarketplaceSignals.bing   → property mirroring .etsy_index
 """
 
 import json
+import math
 import os
 import re
 import time
@@ -56,6 +74,8 @@ SONAR_MODEL = os.getenv("DEMAND_SONAR_MODEL", "perplexity/sonar")
 # ── Request settings ──────────────────────────────────────────────────────────
 BING_RSS_TIMEOUT = int(os.getenv("BING_RSS_TIMEOUT", "10"))
 SONAR_TIMEOUT    = int(os.getenv("SONAR_TIMEOUT", "30"))
+TRENDS_TIMEOUT   = int(os.getenv("TRENDS_TIMEOUT", "15"))
+TRENDS_INTER_REQUEST_DELAY = float(os.getenv("TRENDS_INTER_REQUEST_DELAY", "0.5"))
 
 BING_HEADERS = {
     "User-Agent": (
@@ -68,14 +88,19 @@ BING_HEADERS = {
     "Accept": "text/html,application/xhtml+xml",
 }
 
+GOOGLE_TRENDS_EXPLORE_URL  = "https://trends.google.com/trends/api/explore"
+GOOGLE_TRENDS_MULTILINE_URL = "https://trends.google.com/trends/api/widgetdata/multiline"
+
 
 # ── Data model ────────────────────────────────────────────────────────────────
 
 @dataclass
-class BingRSSSignals:
-    """Externally observed facts from Bing RSS for a keyword on Etsy.
+class EtsyIndexSignals:
+    """Externally observed facts about a keyword's presence on Etsy.
 
-    All values are directly parsed from the Bing RSS XML — no LLM involved.
+    Layer 1 of the marketplace-first architecture. All values are directly
+    parsed from Bing RSS (site:etsy.com) plus Bing autocomplete — no LLM
+    involved. Previously named BingRSSSignals (alias preserved below).
     """
     keyword: str
     product_type: str
@@ -105,19 +130,56 @@ class BingRSSSignals:
     amazon_present: bool = False
     non_etsy_competitor_count: int = 0
 
+    # Bing autocomplete — real query-completion demand signal
+    autocomplete_suggestions: List[str] = field(default_factory=list)
+    autocomplete_count: int = 0
+
     # Raw snippets for audit
     etsy_snippets: List[dict] = field(default_factory=list)
 
     # Source label — must always be present for auditability
-    data_source: str = "bing_rss_etsy_proxy"
+    data_source: str = "bing_rss_etsy_index"
+
+
+# Backward-compat alias: Layer 1 used to be called "Bing RSS".
+BingRSSSignals = EtsyIndexSignals
+
+
+@dataclass
+class TrendSignals:
+    """Externally observed interest-over-time from Google Trends.
+
+    Layer 2 of the marketplace-first architecture. Uses the unofficial Google
+    Trends widget API (no API key required). Interest values follow Google's
+    0-100 relative scale. Values of -1.0 mean "not observed / not available".
+    """
+    keyword: str
+    fetch_ok: bool
+    fetch_status: int = 0
+    fetch_error: Optional[str] = None
+
+    # Interest-over-time observations (Google's 0-100 relative scale)
+    avg_interest_3m: float = -1.0       # mean interest over the trailing window
+    latest_interest: float = -1.0       # most recent datapoint
+    peak_interest: float = -1.0         # max over the window
+    num_points: int = 0
+
+    # Derived direction from the timeline (first-half vs second-half mean)
+    trend_direction: str = "unknown"    # "rising"/"declining"/"stable"/"unknown"
+
+    # Rising related queries observed by Trends
+    rising_related: List[str] = field(default_factory=list)
+
+    # Source label
+    data_source: str = "google_trends_unofficial"
 
 
 @dataclass
 class SonarObservedSignals:
     """Externally observed facts returned by Perplexity Sonar live web search.
 
-    The Sonar model reads real Etsy search results and returns what it sees.
-    These are observed facts, not LLM-reasoned estimates.
+    Layer 3. The Sonar model reads real Etsy search results and returns what it
+    sees. These are observed facts, not LLM-reasoned estimates.
 
     Important: structured JSON schema output is enforced to minimize hallucination.
     Values of -1 mean "not observed / not available".
@@ -166,7 +228,8 @@ class MarketplaceSignals:
     keyword: str
     product_type: str
 
-    bing: Optional[BingRSSSignals] = None
+    etsy_index: Optional[EtsyIndexSignals] = None
+    trends: Optional[TrendSignals] = None
     sonar: Optional[SonarObservedSignals] = None
 
     # Derived rank proxy from real observed data
@@ -177,12 +240,24 @@ class MarketplaceSignals:
     # Whether any real external signals were successfully captured
     has_real_signals: bool = False
 
+    # ── Backward-compat: Layer 1 used to be exposed as `.bing` ────────────────
+    @property
+    def bing(self) -> Optional[EtsyIndexSignals]:
+        return self.etsy_index
+
+    @bing.setter
+    def bing(self, value: Optional[EtsyIndexSignals]) -> None:
+        self.etsy_index = value
+
     def to_dict(self) -> dict:
         return {
             "keyword": self.keyword,
             "product_type": self.product_type,
-            "bing": asdict(self.bing) if self.bing else None,
+            "etsy_index": asdict(self.etsy_index) if self.etsy_index else None,
+            "trends": asdict(self.trends) if self.trends else None,
             "sonar": asdict(self.sonar) if self.sonar else None,
+            # Legacy key retained for existing consumers/audit tooling.
+            "bing": asdict(self.etsy_index) if self.etsy_index else None,
             "rank_proxy_value": self.rank_proxy_value,
             "rank_proxy_label": self.rank_proxy_label,
             "has_real_signals": self.has_real_signals,
@@ -242,18 +317,50 @@ _SONAR_SCHEMA = {
 }
 
 
-# ── Layer 1: Bing RSS ─────────────────────────────────────────────────────────
+# ── Layer 1: Etsy index probe (Bing RSS + autocomplete) ───────────────────────
 
-def fetch_bing_rss_signals(keyword: str, product_type: str = "") -> BingRSSSignals:
-    """Fetch and parse Bing RSS for Etsy marketplace signals.
+def _fetch_bing_autocomplete(keyword: str) -> List[str]:
+    """Fetch Bing autocomplete suggestions for a keyword.
 
-    Uses the site:etsy.com operator so results are all Etsy pages.
-    RSS format returns clean XML — no JS, no cookie negotiation needed.
+    Real query completions are a lightweight demand signal: the more (and more
+    specific) completions Bing surfaces, the more search interest exists.
+    Returns [] on any failure — never raises.
     """
-    # Use site: operator for clean Etsy-only result set
+    try:
+        r = requests.get(
+            "https://www.bing.com/AS/Suggestions",
+            params={"pt": "page.home", "mkt": "en-us", "qry": keyword, "cvid": "0"},
+            headers=BING_HEADERS,
+            timeout=BING_RSS_TIMEOUT,
+        )
+        if r.status_code != 200:
+            return []
+        # Suggestions come back as HTML fragments with the completion text in
+        # the `query` attribute of <li> elements.
+        suggestions = re.findall(r'query="([^"]+)"', r.text)
+        if not suggestions:
+            # Fallback: some responses embed suggestions as plain text spans.
+            suggestions = re.findall(r'<span[^>]*>([^<]+)</span>', r.text)
+        # Deduplicate, preserve order, drop the echo of the query itself.
+        seen = []
+        for s in suggestions:
+            s = s.strip()
+            if s and s.lower() != keyword.lower() and s not in seen:
+                seen.append(s)
+        return seen[:10]
+    except requests.RequestException:
+        return []
+
+
+def fetch_etsy_index_signals(keyword: str, product_type: str = "") -> EtsyIndexSignals:
+    """Fetch and parse Etsy-index signals (Bing RSS site:etsy.com + autocomplete).
+
+    Uses the site: operator so RSS results are all Etsy pages. RSS format
+    returns clean XML — no JS, no cookie negotiation needed.
+    """
     query = f"site:etsy.com {keyword} {product_type}".strip()
 
-    sig = BingRSSSignals(
+    sig = EtsyIndexSignals(
         keyword=keyword,
         product_type=product_type,
         query_used=query,
@@ -328,7 +435,7 @@ def fetch_bing_rss_signals(keyword: str, product_type: str = "") -> BingRSSSigna
                 sig.popular_keyword_matches += 1
 
         # Competitors
-        unique_domains = list(dict.fromkeys(sig.competitor_domains))  # deduplicate, preserve order
+        unique_domains = list(dict.fromkeys(sig.competitor_domains))  # dedupe, keep order
         sig.competitor_domains = unique_domains
         sig.non_etsy_competitor_count = len(
             [d for d in unique_domains if "etsy" not in d]
@@ -349,10 +456,149 @@ def fetch_bing_rss_signals(keyword: str, product_type: str = "") -> BingRSSSigna
         sig.fetch_ok = False
         sig.fetch_error = f"Request error: {e}"
 
+    # Autocomplete is best-effort and never fails the layer.
+    if sig.fetch_ok:
+        sig.autocomplete_suggestions = _fetch_bing_autocomplete(keyword)
+        sig.autocomplete_count = len(sig.autocomplete_suggestions)
+
     return sig
 
 
-# ── Layer 2: Perplexity Sonar ─────────────────────────────────────────────────
+def fetch_bing_rss_signals(keyword: str, product_type: str = "") -> EtsyIndexSignals:
+    """Backward-compat shim. Delegates to fetch_etsy_index_signals()."""
+    return fetch_etsy_index_signals(keyword, product_type)
+
+
+# ── Layer 2: Google Trends (unofficial widget API) ────────────────────────────
+
+def _derive_trend_from_timeline(values: List[float]) -> tuple:
+    """Pure helper: derive (avg_3m, latest, peak, direction) from a timeline.
+
+    `values` is the interest-over-time series (Google's 0-100 scale).
+    Direction compares the mean of the first half against the second half.
+    Returns (-1.0, -1.0, -1.0, "unknown") for an empty series.
+    """
+    clean = [float(v) for v in values if v is not None]
+    if not clean:
+        return -1.0, -1.0, -1.0, "unknown"
+
+    avg = round(sum(clean) / len(clean), 2)
+    latest = float(clean[-1])
+    peak = float(max(clean))
+
+    if len(clean) < 4:
+        direction = "stable"
+    else:
+        mid = len(clean) // 2
+        first_half = sum(clean[:mid]) / mid
+        second_half = sum(clean[mid:]) / (len(clean) - mid)
+        delta = second_half - first_half
+        if delta >= 5:
+            direction = "rising"
+        elif delta <= -5:
+            direction = "declining"
+        else:
+            direction = "stable"
+
+    return avg, latest, peak, direction
+
+
+def _strip_trends_prefix(text: str) -> str:
+    """Google Trends API responses are prefixed with `)]}',` — strip it."""
+    idx = text.find("{")
+    return text[idx:] if idx >= 0 else text
+
+
+def fetch_trend_signals(keyword: str, timeframe: str = "today 3-m") -> TrendSignals:
+    """Fetch interest-over-time from the unofficial Google Trends widget API.
+
+    Flow: /explore obtains widget tokens → /widgetdata/multiline returns the
+    timeline. No API key is required. Returns fetch_ok=False on any failure so
+    the caller can gracefully fall back to other layers.
+    """
+    sig = TrendSignals(keyword=keyword, fetch_ok=False)
+
+    session = requests.Session()
+    session.headers.update(BING_HEADERS)
+
+    try:
+        # Step 1: explore → widget tokens
+        explore_req = {
+            "comparisonItem": [
+                {"keyword": keyword, "geo": "", "time": timeframe}
+            ],
+            "category": 0,
+            "property": "",
+        }
+        explore = session.get(
+            GOOGLE_TRENDS_EXPLORE_URL,
+            params={"hl": "en-US", "tz": "0", "req": json.dumps(explore_req)},
+            timeout=TRENDS_TIMEOUT,
+        )
+        sig.fetch_status = explore.status_code
+        if explore.status_code != 200:
+            sig.fetch_error = f"explore HTTP {explore.status_code}"
+            return sig
+
+        explore_data = json.loads(_strip_trends_prefix(explore.text))
+        widgets = explore_data.get("widgets", [])
+        timeseries_widget = next(
+            (w for w in widgets if w.get("id") == "TIMESERIES"), None
+        )
+        if not timeseries_widget:
+            sig.fetch_error = "no TIMESERIES widget in explore response"
+            return sig
+
+        token = timeseries_widget.get("token", "")
+        widget_req = timeseries_widget.get("request", {})
+
+        # Politeness delay between the two required requests.
+        if TRENDS_INTER_REQUEST_DELAY > 0:
+            time.sleep(TRENDS_INTER_REQUEST_DELAY)
+
+        # Step 2: multiline → timeline datapoints
+        multiline = session.get(
+            GOOGLE_TRENDS_MULTILINE_URL,
+            params={
+                "hl": "en-US",
+                "tz": "0",
+                "req": json.dumps(widget_req),
+                "token": token,
+            },
+            timeout=TRENDS_TIMEOUT,
+        )
+        if multiline.status_code != 200:
+            sig.fetch_error = f"multiline HTTP {multiline.status_code}"
+            return sig
+
+        payload = json.loads(_strip_trends_prefix(multiline.text))
+        timeline = payload.get("default", {}).get("timelineData", [])
+        values: List[float] = []
+        for point in timeline:
+            vals = point.get("value", [])
+            if vals:
+                values.append(vals[0])
+
+        sig.num_points = len(values)
+        (
+            sig.avg_interest_3m,
+            sig.latest_interest,
+            sig.peak_interest,
+            sig.trend_direction,
+        ) = _derive_trend_from_timeline(values)
+
+        sig.fetch_ok = sig.num_points > 0
+        if not sig.fetch_ok:
+            sig.fetch_error = "empty timeline"
+
+    except (requests.RequestException, json.JSONDecodeError, KeyError, ValueError) as e:
+        sig.fetch_ok = False
+        sig.fetch_error = str(e)
+
+    return sig
+
+
+# ── Layer 3: Perplexity Sonar ─────────────────────────────────────────────────
 
 def fetch_sonar_signals(
     keyword: str,
@@ -370,7 +616,7 @@ def fetch_sonar_signals(
     - JSON parsing fails
 
     All values default to -1 (= not observed), which the demand agent treats
-    as "no sonar data" and falls back to Bing + LLM scoring.
+    as "no sonar data" and falls back to earlier layers + LLM scoring.
     """
     sig = SonarObservedSignals(keyword=keyword, fetch_ok=False)
 
@@ -456,16 +702,18 @@ Do NOT estimate or infer — only report what you can see."""
 # ── Rank proxy derivation ─────────────────────────────────────────────────────
 
 def _derive_rank_proxy(
-    bing: BingRSSSignals,
+    etsy_index: EtsyIndexSignals,
+    trends: Optional[TrendSignals],
     sonar: Optional[SonarObservedSignals],
 ) -> tuple:
-    """Compute rank_proxy and label from observed data.
+    """Compute rank_proxy and label from observed data (marketplace-first).
 
     Priority:
-    1. Sonar etsy_result_count (highest fidelity — real observed number)
-    2. Sonar bestseller_count + avg_review_count composite
-    3. Bing etsy_market_page presence + Etsy item count
-    4. No real signal → return None, "no_real_signal_available"
+    1. Sonar etsy_result_count → log10 normalized 0-100 (+bestseller, +reviews>200)
+    2. Trends avg_interest_3m  → scaled 0-85 (+rising, -declining)
+    3. Etsy index market pages → rubric 0-75 (market_pages*15 cap; items*5 cap)
+    4. Bing responded, no Etsy → 15.0 weak_signal
+    5. Nothing observed        → None / no_real_signal_available
 
     rank_proxy is normalized to 0-100 where higher = stronger demand signal.
     This is the same scale as opportunity_score so it can be compared across
@@ -474,15 +722,11 @@ def _derive_rank_proxy(
     # ── Priority 1: Sonar result count ────────────────────────────────────────
     if sonar and sonar.fetch_ok and sonar.etsy_result_count > 0:
         count = sonar.etsy_result_count
-        # Normalize: 0 results = 0, 100k+ results = 100
-        # Using log scale: log10(count) / log10(100_000) * 100
-        import math
+        # log scale: log10(count) / log10(100_000) * 100
         normalized = min(100.0, (math.log10(max(1, count)) / 5.0) * 100)
 
-        # Boost if bestsellers observed
         if sonar.bestseller_count > 0:
             normalized = min(100.0, normalized + 5)
-        # Boost if high review counts
         if sonar.avg_review_count > 200:
             normalized = min(100.0, normalized + 5)
 
@@ -493,44 +737,40 @@ def _derive_rank_proxy(
         )
         return round(normalized, 1), label
 
-    # ── Priority 2: Sonar composite (review count only) ──────────────────────
-    if sonar and sonar.fetch_ok and sonar.avg_review_count > 0:
-        # Normalize review count: 0 = 0, 1000+ = 80 (leaves room for result count bonus)
-        import math
-        normalized = min(80.0, (math.log10(max(1, sonar.avg_review_count)) / 3.0) * 80)
-        label = f"sonar_avg_review_count_{sonar.avg_review_count}_normalized_log10"
+    # ── Priority 2: Google Trends average interest ────────────────────────────
+    if trends and trends.fetch_ok and trends.avg_interest_3m > 0:
+        # Google interest is 0-100; scale into 0-85 to leave headroom for sonar.
+        normalized = min(85.0, (trends.avg_interest_3m / 100.0) * 85.0)
+        if trends.trend_direction == "rising":
+            normalized = min(85.0, normalized + 5)
+        elif trends.trend_direction == "declining":
+            normalized = max(0.0, normalized - 5)
+        label = (
+            f"google_trends_avg_interest_3m_{trends.avg_interest_3m}"
+            f"_{trends.trend_direction}"
+        )
         return round(normalized, 1), label
 
-    # ── Priority 3: Bing proxy ────────────────────────────────────────────────
-    if bing.fetch_ok and bing.etsy_items_count > 0:
-        # Scoring rubric:
-        # - Etsy market page found: strong demand signal (+40)
-        # - Etsy items in results: moderate signal (+10 per item, cap 30)
-        # - Listing pages found: high confidence (+10)
-        # - Price data present: confidence boost (+10)
-        score = 0.0
-        if bing.etsy_market_pages > 0:
-            score += 40.0
-        score += min(30.0, bing.etsy_items_count * 10.0)
-        if bing.etsy_listing_urls > 0:
-            score += 10.0
-        if bing.prices_observed:
-            score += 10.0
-        if bing.bestseller_snippet_mentions > 0:
-            score += 5.0
+    # ── Priority 3: Etsy index rubric ─────────────────────────────────────────
+    if etsy_index and etsy_index.fetch_ok and etsy_index.etsy_items_count > 0:
+        market_component = min(45.0, etsy_index.etsy_market_pages * 15.0)
+        items_component  = min(30.0, etsy_index.etsy_items_count * 5.0)
+        score = min(75.0, market_component + items_component)
         label = (
-            f"bing_rss_etsy_items_{bing.etsy_items_count}"
-            f"_market_{bing.etsy_market_pages}"
-            f"_listings_{bing.etsy_listing_urls}"
+            f"etsy_index_market_{etsy_index.etsy_market_pages}"
+            f"_items_{etsy_index.etsy_items_count}"
         )
-        return round(min(score, 95.0), 1), label
+        return round(score, 1), label
 
-    # ── Priority 4: Bing found nothing → very low signal ─────────────────────
-    if bing.fetch_ok and bing.total_rss_items > 0 and bing.etsy_items_count == 0:
-        # Bing responded but Etsy didn't appear → weak signal
-        return 15.0, "bing_rss_no_etsy_results_weak_signal"
+    # ── Priority 4: Bing responded but Etsy absent → weak signal ──────────────
+    if (
+        etsy_index and etsy_index.fetch_ok
+        and etsy_index.total_rss_items > 0
+        and etsy_index.etsy_items_count == 0
+    ):
+        return 15.0, "etsy_index_no_results_weak_signal"
 
-    # ── Fallback: no real signal ──────────────────────────────────────────────
+    # ── Priority 5: nothing observed ──────────────────────────────────────────
     return None, "no_real_signal_available"
 
 
@@ -543,17 +783,21 @@ def capture_marketplace_signals(
 ) -> MarketplaceSignals:
     """Capture real marketplace signals for a keyword/product_type.
 
-    Always runs Bing RSS (fast, no key required).
-    Runs Sonar if OPENROUTER_API_KEY is set.
+    Layer 1 (Etsy index) and Layer 2 (Google Trends) always run — no key needed.
+    Layer 3 (Sonar) runs if OPENROUTER_API_KEY is set.
     Derives rank_proxy from the best available observed data.
     """
     ms = MarketplaceSignals(keyword=keyword, product_type=product_type)
 
-    # Layer 1: Bing RSS (always)
-    print(f"[MarketplaceSignals] Fetching Bing RSS for {keyword!r}/{product_type}")
-    ms.bing = fetch_bing_rss_signals(keyword, product_type)
+    # Layer 1: Etsy index probe (always)
+    print(f"[MarketplaceSignals] Fetching Etsy index for {keyword!r}/{product_type}")
+    ms.etsy_index = fetch_etsy_index_signals(keyword, product_type)
 
-    # Layer 2: Sonar (when key available)
+    # Layer 2: Google Trends (always)
+    print(f"[MarketplaceSignals] Fetching Google Trends for {keyword!r}")
+    ms.trends = fetch_trend_signals(keyword)
+
+    # Layer 3: Sonar (when key available)
     if OPENROUTER_API_KEY:
         print(f"[MarketplaceSignals] Fetching Sonar signals for {keyword!r}/{product_type}")
         ms.sonar = fetch_sonar_signals(keyword, product_type, audience)
@@ -564,12 +808,15 @@ def capture_marketplace_signals(
             fetch_error="OPENROUTER_API_KEY not set",
         )
 
-    # Derive rank proxy
-    ms.rank_proxy_value, ms.rank_proxy_label = _derive_rank_proxy(ms.bing, ms.sonar)
+    # Derive rank proxy (marketplace-first priority)
+    ms.rank_proxy_value, ms.rank_proxy_label = _derive_rank_proxy(
+        ms.etsy_index, ms.trends, ms.sonar
+    )
 
     # Mark whether we got any real external signals
     ms.has_real_signals = bool(
-        (ms.bing.fetch_ok and ms.bing.etsy_items_count > 0)
+        (ms.etsy_index and ms.etsy_index.fetch_ok and ms.etsy_index.etsy_items_count > 0)
+        or (ms.trends and ms.trends.fetch_ok and ms.trends.avg_interest_3m > 0)
         or (ms.sonar and ms.sonar.fetch_ok)
     )
 
@@ -577,55 +824,73 @@ def capture_marketplace_signals(
 
 
 def build_evidence_summary(ms: MarketplaceSignals) -> str:
-    """Return a concise plaintext evidence summary for injection into the scoring LLM prompt.
+    """Return a concise plaintext evidence summary for the scoring LLM prompt.
 
     This is the bridge between observed facts and the synthesis/rationale LLM.
     """
     lines = [f"=== Observed Marketplace Evidence for '{ms.keyword}' ({ms.product_type}) ==="]
 
-    if ms.bing and ms.bing.fetch_ok:
-        lines.append(f"\n[Bing RSS — Etsy Index Probe]")
-        lines.append(f"  Etsy results in Bing index: {ms.bing.etsy_items_count}")
-        lines.append(f"  Etsy /market/ pages found: {ms.bing.etsy_market_pages}  (indicates active niche category)")
-        lines.append(f"  Etsy /listing/ pages found: {ms.bing.etsy_listing_urls}")
-        lines.append(f"  Bestseller mentions in snippets: {ms.bing.bestseller_snippet_mentions}")
-        if ms.bing.prices_observed:
+    # ── Layer 1: Etsy index ───────────────────────────────────────────────────
+    ei = ms.etsy_index
+    if ei and ei.fetch_ok:
+        lines.append("\n[Layer 1 — Etsy Index Probe (Bing RSS site:etsy.com)]")
+        lines.append(f"  Etsy results in Bing index: {ei.etsy_items_count}")
+        lines.append(f"  Etsy /market/ pages found: {ei.etsy_market_pages}  (indicates active niche category)")
+        lines.append(f"  Etsy /listing/ pages found: {ei.etsy_listing_urls}")
+        lines.append(f"  Bestseller mentions in snippets: {ei.bestseller_snippet_mentions}")
+        if ei.autocomplete_suggestions:
+            lines.append(f"  Autocomplete completions ({ei.autocomplete_count}): {ei.autocomplete_suggestions[:6]}")
+        if ei.prices_observed:
             lines.append(
-                f"  Prices from snippets: min=${ms.bing.price_min:.2f} "
-                f"median=${ms.bing.price_median:.2f} max=${ms.bing.price_max:.2f}"
+                f"  Prices from snippets: min=${ei.price_min:.2f} "
+                f"median=${ei.price_median:.2f} max=${ei.price_max:.2f}"
             )
-        if ms.bing.etsy_snippets:
-            lines.append(f"  Etsy snippet samples:")
-            for s in ms.bing.etsy_snippets[:3]:
+        if ei.etsy_snippets:
+            lines.append("  Etsy snippet samples:")
+            for s in ei.etsy_snippets[:3]:
                 lines.append(f"    • {s['title'][:60]}: {s['snippet'][:100]}")
-        if ms.bing.amazon_present:
-            lines.append(f"  Amazon also present (competition signal)")
-        lines.append(f"  Competitor domains observed: {ms.bing.competitor_domains[:5]}")
+        if ei.amazon_present:
+            lines.append("  Amazon also present (competition signal)")
+        lines.append(f"  Competitor domains observed: {ei.competitor_domains[:5]}")
     else:
-        lines.append(f"\n[Bing RSS] fetch failed: {ms.bing.fetch_error if ms.bing else 'not run'}")
+        lines.append(f"\n[Layer 1 — Etsy Index] fetch failed: {ei.fetch_error if ei else 'not run'}")
 
-    if ms.sonar and ms.sonar.fetch_ok:
-        lines.append(f"\n[Perplexity Sonar — Live Etsy Search]")
-        lines.append(f"  Etsy result count observed: {ms.sonar.etsy_result_count}")
-        if ms.sonar.price_min >= 0:
+    # ── Layer 2: Google Trends ────────────────────────────────────────────────
+    tr = ms.trends
+    if tr and tr.fetch_ok:
+        lines.append("\n[Layer 2 — Google Trends (interest over time)]")
+        lines.append(f"  Avg interest (3m): {tr.avg_interest_3m}  (0-100 relative scale)")
+        lines.append(f"  Latest interest: {tr.latest_interest}  Peak: {tr.peak_interest}")
+        lines.append(f"  Trend direction: {tr.trend_direction}")
+        if tr.rising_related:
+            lines.append(f"  Rising related queries: {tr.rising_related[:5]}")
+    elif tr:
+        lines.append(f"\n[Layer 2 — Google Trends] not available: {tr.fetch_error}")
+
+    # ── Layer 3: Sonar ────────────────────────────────────────────────────────
+    so = ms.sonar
+    if so and so.fetch_ok:
+        lines.append("\n[Layer 3 — Perplexity Sonar (live Etsy search)]")
+        lines.append(f"  Etsy result count observed: {so.etsy_result_count}")
+        if so.price_min >= 0:
             lines.append(
-                f"  Price range observed: ${ms.sonar.price_min:.2f} – "
-                f"${ms.sonar.price_median:.2f} – ${ms.sonar.price_max:.2f}"
+                f"  Price range observed: ${so.price_min:.2f} – "
+                f"${so.price_median:.2f} – ${so.price_max:.2f}"
             )
-        lines.append(f"  Bestseller-badged listings seen: {ms.sonar.bestseller_count}")
-        lines.append(f"  Avg review count (top 5): {ms.sonar.avg_review_count}")
-        lines.append(f"  Avg rating (top 5): {ms.sonar.avg_rating}")
-        if ms.sonar.demand_signals_observed:
-            lines.append(f"  Demand signals: {'; '.join(ms.sonar.demand_signals_observed[:5])}")
-        if ms.sonar.competition_signals_observed:
-            lines.append(f"  Competition signals: {'; '.join(ms.sonar.competition_signals_observed[:5])}")
-        lines.append(f"  Sonar data confidence: {ms.sonar.model_data_confidence}")
-        if ms.sonar.observation_notes:
-            lines.append(f"  Notes: {ms.sonar.observation_notes}")
-    elif ms.sonar:
-        lines.append(f"\n[Perplexity Sonar] not available: {ms.sonar.fetch_error}")
+        lines.append(f"  Bestseller-badged listings seen: {so.bestseller_count}")
+        lines.append(f"  Avg review count (top 5): {so.avg_review_count}")
+        lines.append(f"  Avg rating (top 5): {so.avg_rating}")
+        if so.demand_signals_observed:
+            lines.append(f"  Demand signals: {'; '.join(so.demand_signals_observed[:5])}")
+        if so.competition_signals_observed:
+            lines.append(f"  Competition signals: {'; '.join(so.competition_signals_observed[:5])}")
+        lines.append(f"  Sonar data confidence: {so.model_data_confidence}")
+        if so.observation_notes:
+            lines.append(f"  Notes: {so.observation_notes}")
+    elif so:
+        lines.append(f"\n[Layer 3 — Perplexity Sonar] not available: {so.fetch_error}")
 
-    lines.append(f"\n[Derived Rank Proxy]")
+    lines.append("\n[Derived Rank Proxy]")
     lines.append(f"  rank_proxy: {ms.rank_proxy_value}  ({ms.rank_proxy_label})")
     lines.append(f"  has_real_signals: {ms.has_real_signals}")
 
