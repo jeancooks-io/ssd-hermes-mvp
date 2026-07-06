@@ -4,6 +4,7 @@ from bus import get_pending_events, mark_event_done, publish_event
 from agents.research_agent import handle_research
 from agents.demand_agent import handle_demand_validation
 from agents.design_agent import handle_design
+from agents.niche_discovery_agent import handle_niche_discovery
 from task_utils import update_task_status
 from approval_utils import create_approval
 from agents.asset_agent import generate_design_asset
@@ -43,9 +44,49 @@ def process_pending_events():
 
         for event in events:
             if event.event_type == "pipeline.start":
-                print(f"[Orchestrator] Handling pipeline.start for task {event.task_id}")
+                payload = json.loads(event.payload) if isinstance(event.payload, str) else event.payload
+                query = (payload.get("query") or "").strip()
+                if query:
+                    # Manual path: query provided — skip niche discovery, go straight to research
+                    print(f"[Orchestrator] pipeline.start: query provided — routing to research directly")
+                    update_task_status(event.task_id, "running_research")
+                    handle_research(event)
+                else:
+                    # Automatic path: product_type-only — run niche discovery first
+                    print(f"[Orchestrator] pipeline.start: no query — routing to niche discovery")
+                    update_task_status(event.task_id, "running_niche_discovery")
+                    handle_niche_discovery(event)
+                mark_event_done(event.id)
+
+            elif event.event_type == "niche.selected":
+                payload = json.loads(event.payload) if isinstance(event.payload, str) else event.payload
+                print(
+                    f"[Orchestrator] Niche selected for task {event.task_id}: "
+                    f"'{payload.get('selected_niche')}' via query='{payload.get('selected_query')}'"
+                )
+
+                synthetic_payload = {
+                    "product_type": payload["product_type"],
+                    "query":        payload["selected_query"],
+                    "audience":     payload.get("selected_buyer_intent", ""),
+                    "niche":        payload.get("selected_niche", ""),
+                }
+
+                class _NicheSelectedSyntheticEvent:
+                    def __init__(self, task_id, pl):
+                        self.task_id = task_id
+                        self.payload = json.dumps(pl) if isinstance(pl, dict) else pl
+
+                synthetic_event = _NicheSelectedSyntheticEvent(event.task_id, synthetic_payload)
                 update_task_status(event.task_id, "running_research")
-                handle_research(event)
+                handle_research(synthetic_event)
+                mark_event_done(event.id)
+
+            elif event.event_type == "niche.rejected":
+                payload = json.loads(event.payload) if isinstance(event.payload, str) else event.payload
+                reason  = payload.get("reason", "unknown")
+                print(f"[Orchestrator] Niche rejected for task {event.task_id}: reason={reason}")
+                update_task_status(event.task_id, "no_viable_niche_found")
                 mark_event_done(event.id)
 
             elif event.event_type == "research.completed":
