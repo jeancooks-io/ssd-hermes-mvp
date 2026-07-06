@@ -32,6 +32,19 @@ class Approval(Base):
     status = Column(String, nullable=False, default="pending")
     requested_at = Column(DateTime(timezone=True), server_default=func.now())
 
+class TelegramApproval(Base):
+    # Audit log of decisions made through the Telegram approval surface.
+    # Niche decisions have no other home; design decisions are also mirrored
+    # here for a single, idempotent record of every Telegram action.
+    __tablename__ = "telegram_approvals"
+
+    id = Column(Integer, primary_key=True)
+    task_id = Column(Integer, ForeignKey("tasks.id"), nullable=False)
+    entity_type = Column(String, nullable=False)   # "niche" | "design"
+    decision = Column(String, nullable=False)       # approved|rejected|skipped|revision
+    decided_at = Column(String, nullable=False)      # ISO timestamp string
+
+
 class Setting(Base):
     __tablename__ = "settings"
 

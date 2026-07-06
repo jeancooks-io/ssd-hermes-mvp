@@ -1,7 +1,12 @@
 import os
 from dotenv import load_dotenv
 from telegram import Update
-from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
+from telegram.ext import (
+    ApplicationBuilder,
+    CommandHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+)
 from event_utils import mark_latest_event_done
 import json
 from db import SessionLocal
@@ -9,7 +14,8 @@ from models import Task, Approval
 
 
 from bus import publish_event
-from approval_utils import approve_task, reject_task
+from approval_utils import approve_task, reject_task, get_latest_decision, get_recent_decisions
+from hermes_actions import act_on_niche, act_on_design
 from task_utils import get_all_tasks, update_task_status, get_task, get_recent_tasks, get_active_tasks
 from listing_utils import get_latest_listing_draft_for_task
 
@@ -18,10 +24,176 @@ load_dotenv()
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 AUTHORIZED_CHAT_ID = int(os.getenv("AUTHORIZED_CHAT_ID"))
 
+HELP_TEXT = (
+    "Hermes approval bot commands:\n"
+    "/start - welcome\n"
+    "/help - this message\n"
+    "/status - active tasks\n"
+    "/task <task_id> - show task info\n"
+    "/approvals - list pending approvals (alias: /pending)\n"
+    "/recent - recent Telegram decisions\n"
+    "/approve_niche <task_id>\n"
+    "/reject_niche <task_id>\n"
+    "/skip_niche <task_id>\n"
+    "/approve_design <task_id>\n"
+    "/reject_design <task_id>\n"
+    "/revise_design <task_id>\n"
+    "/pipeline <product_type> <query> - start a pipeline"
+)
+
+
+def _authorized(update: Update) -> bool:
+    chat = update.effective_chat
+    return chat is not None and chat.id == AUTHORIZED_CHAT_ID
+
+
+def _parse_task_id(args):
+    if not args:
+        return None
+    try:
+        return int(args[0])
+    except (ValueError, TypeError):
+        return None
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != AUTHORIZED_CHAT_ID:
+    if not _authorized(update):
         return
-    await update.message.reply_text("ShiftStudio bot is online.")
+    await update.message.reply_text(
+        "Hermes approval bot is online. Send /help for commands."
+    )
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _authorized(update):
+        return
+    await update.message.reply_text(HELP_TEXT)
+
+
+async def task_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _authorized(update):
+        return
+    task_id = _parse_task_id(context.args)
+    if task_id is None:
+        await update.message.reply_text("Usage: /task <task_id>")
+        return
+    task = get_task(task_id)
+    if not task:
+        await update.message.reply_text(f"Task {task_id} not found.")
+        return
+    try:
+        payload = json.loads(task.payload) if task.payload else {}
+    except Exception:
+        payload = {}
+    niche_decision = get_latest_decision(task_id, "niche") or "none"
+    design_decision = get_latest_decision(task_id, "design") or "none"
+    await update.message.reply_text(
+        f"Task {task.id} | {task.status}\n"
+        f"Product: {payload.get('product_type', '-')}\n"
+        f"Query: {payload.get('query', '-')}\n"
+        f"Niche decision: {niche_decision}\n"
+        f"Design decision: {design_decision}"
+    )
+
+
+async def recent_decisions(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _authorized(update):
+        return
+    rows = get_recent_decisions(10)
+    if not rows:
+        await update.message.reply_text("No decisions recorded yet.")
+        return
+    lines = [
+        f"Task {r.task_id} | {r.entity_type} | {r.decision} | {r.decided_at}"
+        for r in rows
+    ]
+    await update.message.reply_text("\n".join(lines))
+
+
+async def approve_niche(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _authorized(update):
+        return
+    task_id = _parse_task_id(context.args)
+    if task_id is None:
+        await update.message.reply_text("Usage: /approve_niche <task_id>")
+        return
+    await update.message.reply_text(act_on_niche(task_id, "approved"))
+
+
+async def reject_niche(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _authorized(update):
+        return
+    task_id = _parse_task_id(context.args)
+    if task_id is None:
+        await update.message.reply_text("Usage: /reject_niche <task_id>")
+        return
+    await update.message.reply_text(act_on_niche(task_id, "rejected"))
+
+
+async def skip_niche(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _authorized(update):
+        return
+    task_id = _parse_task_id(context.args)
+    if task_id is None:
+        await update.message.reply_text("Usage: /skip_niche <task_id>")
+        return
+    await update.message.reply_text(act_on_niche(task_id, "skipped"))
+
+
+async def revise_design(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _authorized(update):
+        return
+    task_id = _parse_task_id(context.args)
+    if task_id is None:
+        await update.message.reply_text("Usage: /revise_design <task_id>")
+        return
+    await update.message.reply_text(act_on_design(task_id, "revision"))
+
+
+_CALLBACK_ACTIONS = {
+    "approve_niche": ("niche", "approved"),
+    "reject_niche": ("niche", "rejected"),
+    "skip_niche": ("niche", "skipped"),
+    "approve_design": ("design", "approved"),
+    "reject_design": ("design", "rejected"),
+    "revise_design": ("design", "revision"),
+}
+
+
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query is None:
+        return
+    if not _authorized(update):
+        await query.answer()
+        return
+    await query.answer()
+
+    data = query.data or ""
+    try:
+        action, raw_task_id = data.split(":", 1)
+        task_id = int(raw_task_id)
+    except (ValueError, TypeError):
+        await query.message.reply_text(f"Unrecognized action: {data}")
+        return
+
+    mapping = _CALLBACK_ACTIONS.get(action)
+    if not mapping:
+        await query.message.reply_text(f"Unrecognized action: {data}")
+        return
+
+    entity, decision = mapping
+    if entity == "niche":
+        result = act_on_niche(task_id, decision)
+    else:
+        result = act_on_design(task_id, decision)
+
+    # Remove the buttons so duplicate clicks are avoided at the UI layer too.
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await query.message.reply_text(result)
 
 async def pipeline(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != AUTHORIZED_CHAT_ID:
@@ -132,68 +304,23 @@ async def pending_approvals(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n\n".join(lines))
 
 async def approve_design(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != AUTHORIZED_CHAT_ID:
+    if not _authorized(update):
         return
-
-    if not context.args:
+    task_id = _parse_task_id(context.args)
+    if task_id is None:
         await update.message.reply_text("Usage: /approve_design <task_id>")
         return
-
-    task_id = int(context.args[0])
-
-    approved = approve_task(task_id, "design")
-
-    if not approved:
-        await update.message.reply_text(f"No pending design approval found for task {task_id}")
-        return
-
-    task = get_task(task_id)
-    try:
-        task_payload = json.loads(task.payload) if task and task.payload else {}
-    except Exception:
-        task_payload = {}
-
-    product_type = task_payload.get("product_type")
-    if not product_type:
-        await update.message.reply_text(
-            f"Cannot approve design for task {task_id}: task payload is missing product_type."
-        )
-        return
-
-    publish_event(
-        event_type="design.approved",
-        source_agent="telegram",
-        payload={"task_id": task_id, "approval_type": "design", "product_type": product_type},
-        task_id=task_id
-    )
-
-    await update.message.reply_text(f"Approved design for task {task_id}")
+    await update.message.reply_text(act_on_design(task_id, "approved"))
 
 
 async def reject_design(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != AUTHORIZED_CHAT_ID:
+    if not _authorized(update):
         return
-
-    if not context.args:
+    task_id = _parse_task_id(context.args)
+    if task_id is None:
         await update.message.reply_text("Usage: /reject_design <task_id>")
         return
-
-    task_id = int(context.args[0])
-
-    rejected = reject_task(task_id, "design")
-
-    if not rejected:
-        await update.message.reply_text(f"No pending design approval found for task {task_id}")
-        return
-
-    publish_event(
-        event_type="design.rejected",
-        source_agent="telegram",
-        payload={"task_id": task_id, "approval_type": "design"},
-        task_id=task_id
-    )
-
-    await update.message.reply_text(f"Rejected design for task {task_id}")
+    await update.message.reply_text(act_on_design(task_id, "rejected"))
 
 
 async def review_listing(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -334,14 +461,24 @@ def main():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("pipeline", pipeline))
     app.add_handler(CommandHandler("status", status))
+    app.add_handler(CommandHandler("task", task_info))
+    app.add_handler(CommandHandler("recent", recent_decisions))
+    app.add_handler(CommandHandler("approve_niche", approve_niche))
+    app.add_handler(CommandHandler("reject_niche", reject_niche))
+    app.add_handler(CommandHandler("skip_niche", skip_niche))
     app.add_handler(CommandHandler("approve_design", approve_design))
     app.add_handler(CommandHandler("reject_design", reject_design))
+    app.add_handler(CommandHandler("revise_design", revise_design))
+    app.add_handler(CommandHandler("approvals", pending_approvals))
+    app.add_handler(CommandHandler("pending", pending_approvals))
     app.add_handler(CommandHandler("pending_approvals", pending_approvals))
     app.add_handler(CommandHandler("review_listing", review_listing))
     app.add_handler(CommandHandler("approve_listing", approve_listing))
     app.add_handler(CommandHandler("reject_listing", reject_listing))
+    app.add_handler(CallbackQueryHandler(handle_callback))
 
     app.run_polling()
 

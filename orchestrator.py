@@ -12,6 +12,7 @@ from agents.etsy_agent import handle_listing_draft
 from asset_repository import insert_asset_record
 from db import SessionLocal
 from models import Event as EventModel
+import telegram_notifier
 
 
 def _latest_event_payload(task_id, event_type):
@@ -65,6 +66,8 @@ def process_pending_events():
                     f"'{payload.get('selected_niche')}' via query='{payload.get('selected_query')}'"
                 )
 
+                telegram_notifier.notify_niche_selected(payload)
+
                 synthetic_payload = {
                     "product_type": payload["product_type"],
                     "query":        payload["selected_query"],
@@ -86,6 +89,7 @@ def process_pending_events():
                 payload = json.loads(event.payload) if isinstance(event.payload, str) else event.payload
                 reason  = payload.get("reason", "unknown")
                 print(f"[Orchestrator] Niche rejected for task {event.task_id}: reason={reason}")
+                telegram_notifier.notify_niche_rejected(payload)
                 update_task_status(event.task_id, "no_viable_niche_found")
                 mark_event_done(event.id)
 
@@ -155,6 +159,9 @@ def process_pending_events():
                     mark_event_done(event.id)
                     continue
                 print(f"[Orchestrator] Design completed for task {event.task_id}")
+                design_payload = json.loads(event.payload) if isinstance(event.payload, str) else event.payload
+                design_payload.setdefault("task_id", event.task_id)
+                telegram_notifier.notify_design_completed(design_payload)
                 create_approval(event.task_id, "design")
                 update_task_status(event.task_id, "awaiting_design_approval")
                 mark_event_done(event.id)
