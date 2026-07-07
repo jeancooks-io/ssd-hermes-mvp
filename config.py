@@ -33,3 +33,13 @@ SQLITE_DB_PATH = PROJECT_ROOT / "shiftstudio.db"
 # relative to the process working directory (NOT anchored to PROJECT_ROOT,
 # to preserve current runtime behavior exactly).
 ASSET_ROOT = Path(os.getenv("ASSET_ROOT", "./storage/generated_assets"))
+
+# ── Printify ──────────────────────────────────────────────────────────────────
+# PRINTIFY_API_KEY must be set in the environment.
+# The Printify client will raise PrintifyConfigError at init if it is missing.
+PRINTIFY_API_KEY = os.getenv("PRINTIFY_API_KEY")
+
+# PRINTIFY_SHOP_ID is optional; if set it overrides auto-discovery.
+# Leave unset initially — the client will call /shops.json and auto-select
+# the single connected store. Only set this if you ever have multiple stores.
+PRINTIFY_SHOP_ID = os.getenv("PRINTIFY_SHOP_ID")

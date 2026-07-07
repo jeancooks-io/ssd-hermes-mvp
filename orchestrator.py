@@ -292,6 +292,11 @@ def process_pending_events():
             elif event.event_type == "listing.approved":
                 print(f"[Orchestrator] Listing approved for task {event.task_id}")
                 update_task_status(event.task_id, "listing_approved")
+                import logging as _logging
+                _logging.getLogger(__name__).info(
+                    "[printify] listing approved for task %s — design ready for Printify product creation",
+                    event.task_id,
+                )
                 mark_event_done(event.id)
 
             elif event.event_type == "listing.rejected":
