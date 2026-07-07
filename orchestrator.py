@@ -9,6 +9,7 @@ from task_utils import update_task_status
 from approval_utils import create_approval
 from agents.asset_agent import generate_design_asset
 from agents.etsy_agent import handle_listing_draft
+from agents.printify_agent import handle_printify
 from asset_repository import insert_asset_record
 from db import SessionLocal
 from models import Event as EventModel
@@ -292,11 +293,7 @@ def process_pending_events():
             elif event.event_type == "listing.approved":
                 print(f"[Orchestrator] Listing approved for task {event.task_id}")
                 update_task_status(event.task_id, "listing_approved")
-                import logging as _logging
-                _logging.getLogger(__name__).info(
-                    "[printify] listing approved for task %s — design ready for Printify product creation",
-                    event.task_id,
-                )
+                handle_printify(event)
                 mark_event_done(event.id)
 
             elif event.event_type == "listing.rejected":
@@ -343,6 +340,24 @@ def process_pending_events():
                     },
                     task_id=event.task_id,
                 )
+                mark_event_done(event.id)
+
+            elif event.event_type == "printify.product_created":
+                payload = json.loads(event.payload) if isinstance(event.payload, str) else event.payload
+                printify_id = payload.get("printify_product_id", "?")
+                print(
+                    f"[Orchestrator] Printify product created for task {event.task_id} "                    f"(printify_id={printify_id})"
+                )
+                update_task_status(event.task_id, "printify_product_created")
+                mark_event_done(event.id)
+
+            elif event.event_type == "printify.product_failed":
+                payload = json.loads(event.payload) if isinstance(event.payload, str) else event.payload
+                error = payload.get("error", "unknown")
+                print(
+                    f"[Orchestrator] Printify product creation failed for task {event.task_id}: {error}"
+                )
+                update_task_status(event.task_id, "printify_product_failed")
                 mark_event_done(event.id)
 
             elif event.event_type == "design.rejected":

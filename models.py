@@ -167,3 +167,25 @@ class DemandRankSnapshot(Base):
     rating = Column(Float, nullable=True)
     demand_signal_id = Column(Integer, ForeignKey("demand_signals.id"), nullable=True)
     captured_at = Column(String, nullable=False)  # ISO string
+
+
+class PrintifyProduct(Base):
+    """
+    Records Printify products created from approved Hermes listing drafts.
+    One row per successful product creation call.
+    """
+    __tablename__ = "printify_products"
+
+    id = Column(Integer, primary_key=True)
+    task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True)
+    listing_draft_id = Column(Integer, nullable=True)           # FK to listing_drafts.id
+    asset_id = Column(Integer, nullable=True)                   # FK to assets.id
+    printify_product_id = Column(String, nullable=False)        # Printify's product id string
+    printify_shop_id = Column(String, nullable=False)
+    blueprint_id = Column(Integer, nullable=True)
+    print_provider_id = Column(Integer, nullable=True)
+    printify_image_id = Column(String, nullable=True)           # Printify image library id
+    title = Column(Text, nullable=True)
+    status = Column(String, nullable=False, default="draft")    # draft | published | failed
+    raw_response_json = Column(Text, nullable=True)             # full API response for audit
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
