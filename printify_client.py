@@ -139,3 +139,114 @@ def get_variants(blueprint_id: int, print_provider_id: int) -> list[dict]:
         f"/catalog/blueprints/{blueprint_id}"
         f"/print_providers/{print_provider_id}/variants.json"
     )
+
+
+def _post(path: str, body: dict) -> dict:
+    """POST {BASE_URL}{path} with JSON body. Logs URL + status. Raises PrintifyAPIError on error."""
+    url = f"{BASE_URL}{path}"
+    resp = requests.post(url, headers=_headers(), json=body, timeout=30)
+    logger.debug("[printify] POST %s → %s", url, resp.status_code)
+    if not resp.ok:
+        raise PrintifyAPIError(resp.status_code, resp.text, url)
+    return resp.json()
+
+
+def upload_image(file_name: str, image_path: str) -> dict:
+    """
+    Upload a local image file to Printify's image library.
+
+    POST /v1/uploads/images.json
+    Returns the full Printify image object including 'id' (used as src in product print areas).
+
+    Raises FileNotFoundError if image_path does not exist.
+    Raises PrintifyAPIError on API failure.
+    """
+    import base64
+
+    path = __import__("pathlib").Path(image_path)
+    if not path.exists():
+        raise FileNotFoundError(f"[printify] Image file not found: {image_path}")
+
+    raw = path.read_bytes()
+    encoded = base64.b64encode(raw).decode("utf-8")
+
+    # Determine content type from extension
+    ext = path.suffix.lower()
+    mime = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }.get(ext, "image/png")
+
+    body = {
+        "file_name": file_name,
+        "contents": encoded,
+    }
+
+    logger.debug("[printify] uploading image: %s (%s bytes)", file_name, len(raw))
+    result = _post("/uploads/images.json", body)
+    logger.debug("[printify] image uploaded, id=%s", result.get("id"))
+    return result
+
+
+def create_product(
+    shop_id: str,
+    title: str,
+    description: str,
+    blueprint_id: int,
+    print_provider_id: int,
+    image_src_id: str,
+    variant_ids: list[int],
+    tags: list[str] | None = None,
+) -> dict:
+    """
+    Create a Printify product draft.
+
+    POST /v1/shops/{shop_id}/products.json
+
+    Parameters
+    ----------
+    shop_id           Printify shop/store id (string).
+    title             Product title (from listing draft).
+    description       Product description (from listing draft).
+    blueprint_id      Blueprint id (e.g. 12 for Bella+Canvas 3001).
+    print_provider_id Print provider id (e.g. 99 for Printify Choice).
+    image_src_id      Printify image library id returned by upload_image().
+    variant_ids       List of variant ids to include (from get_variants()).
+    tags              Optional list of tag strings.
+
+    Returns the full Printify product object including 'id'.
+    """
+    body = {
+        "title": title,
+        "description": description,
+        "blueprint_id": blueprint_id,
+        "print_provider_id": print_provider_id,
+        "variants": [{"id": vid, "price": 2499, "is_enabled": True} for vid in variant_ids],
+        "print_areas": [
+            {
+                "variant_ids": variant_ids,
+                "placeholders": [
+                    {
+                        "position": "front",
+                        "images": [
+                            {
+                                "id": image_src_id,
+                                "x": 0.5,
+                                "y": 0.5,
+                                "scale": 1.0,
+                                "angle": 0,
+                            }
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+    if tags:
+        body["tags"] = tags[:13]  # Printify max 13 tags
+
+    result = _post(f"/shops/{shop_id}/products.json", body)
+    logger.debug("[printify] product created, id=%s", result.get("id"))
+    return result
