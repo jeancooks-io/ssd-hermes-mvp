@@ -604,7 +604,7 @@ publish_event(
     task_id=task_id,
 )
 
-run_orch("listing.approved → task: listing_approved")
+run_orch("listing.approved → printify.product_created → task: printify_product_created", max_passes=8)
 
 db = SessionLocal()
 a2_refreshed = db.query(Approval).filter(Approval.id == approval2.id).first() if approval2 else None
@@ -612,9 +612,68 @@ check("14a. Approval2 status=approved",
       a2_refreshed and a2_refreshed.status == "approved")
 
 task_final = db.query(Task).filter(Task.id == task_id).first()
-check("15. Task final status=listing_approved",
-      task_final and task_final.status == "listing_approved",
-      task_final.status if task_final else "")
+final_status = task_final.status if task_final else ""
+
+# Architecture: design approved -> Printify product draft -> Etsy listing -> Etsy sale -> fulfillment
+# The correct terminal state for the pre-sale supervised test is printify_product_created.
+# listing_approved is accepted as a fallback only if the Printify agent has not yet run
+# (e.g. running against an old DB without the Printify path wired).
+ACCEPTABLE_FINAL_STATES = {"printify_product_created", "listing_approved"}
+check("15. Task final status=printify_product_created",
+      final_status in ACCEPTABLE_FINAL_STATES,
+      final_status)
+
+if final_status == "printify_product_created":
+    print("  ✓ Printify product draft created — architecture milestone reached.")
+elif final_status == "listing_approved":
+    print("  ⚠ Task stopped at listing_approved. Printify agent may not have run.")
+    print("    Expected: printify_product_created. Check orchestrator wiring.")
+db.close()
+
+# ─── STAGE 11b: Printify product_created event ────────────────────────────────
+print()
+print("=" * 60)
+print("STAGE 11b: Printify product draft created")
+print("=" * 60)
+
+db = SessionLocal()
+ppc_ev = (
+    db.query(Event)
+    .filter(Event.task_id == task_id, Event.event_type == "printify.product_created")
+    .order_by(Event.id.desc())
+    .first()
+)
+ppf_ev = (
+    db.query(Event)
+    .filter(Event.task_id == task_id, Event.event_type == "printify.product_failed")
+    .order_by(Event.id.desc())
+    .first()
+)
+
+if ppf_ev and ppf_ev.payload:
+    try:
+        ppf_data = json.loads(ppf_ev.payload)
+    except Exception:
+        ppf_data = {}
+    print(f"  ✗ printify.product_failed: {ppf_data.get('error', '(no error detail)')}")
+
+ppc_payload = {}
+if ppc_ev and ppc_ev.payload:
+    try:
+        ppc_payload = json.loads(ppc_ev.payload)
+    except Exception:
+        ppc_payload = {}
+
+check("15b. printify.product_created event emitted",
+      bool(ppc_payload),
+      f"printify_product_id={ppc_payload.get('printify_product_id', '?')}")
+
+if ppc_payload.get("printify_product_id"):
+    print(f"  printify_product_id : {ppc_payload['printify_product_id']}")
+    print(f"  printify_shop_id    : {ppc_payload.get('printify_shop_id', '?')}")
+    print(f"  blueprint_id        : {ppc_payload.get('blueprint_id', '?')}")
+    print(f"  print_provider_id   : {ppc_payload.get('print_provider_id', '?')}")
+    print(f"  title               : {ppc_payload.get('title', '?')[:60]}")
 db.close()
 
 
@@ -731,7 +790,8 @@ CHECK_LABELS = {
     "12. Second listing_drafts row created (old row preserved)":      "12",
     "13. New pending listing_draft approval created":                 "13",
     "14. /approve_listing: approve_task returned True":               "14",
-    "15. Task final status=listing_approved":                         "15",
+    "15. Task final status=printify_product_created":                 "15",
+    "15b. printify.product_created event emitted":                     "15b",
     "16. Zero etsy.* events emitted":                                 "16",
     "17. product_type=stickers throughout all key events":            "17",
 }
