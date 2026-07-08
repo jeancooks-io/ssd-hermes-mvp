@@ -265,6 +265,41 @@ def get_product(shop_id: str, product_id: str) -> dict:
     return _get(f"/shops/{shop_id}/products/{product_id}.json")
 
 
+def extract_etsy_listing_id(product: dict) -> str | None:
+    """
+    Pull the real Etsy listing id out of a Printify product object.
+
+    After a product is published to a connected Etsy store, Printify records the
+    sales-channel reference on the product's `external` field. Depending on the
+    account/API version this is either a single object or a list of objects,
+    each shaped like:
+        {"id": "<etsy_listing_id>", "handle": "https://www.etsy.com/listing/<id>/..."}
+
+    `id` is the Etsy listing id we need to map an inbound sale back to a Hermes
+    listing. If `id` is absent we fall back to parsing it out of the Etsy
+    `handle` URL (.../listing/<id>/...). Returns None if nothing usable is found
+    (e.g. Printify has not finished pushing the listing to Etsy yet).
+    """
+    external = product.get("external")
+    if not external:
+        return None
+    candidates = external if isinstance(external, list) else [external]
+    for entry in candidates:
+        if not isinstance(entry, dict):
+            continue
+        ext_id = entry.get("id")
+        if ext_id not in (None, ""):
+            return str(ext_id)
+        handle = entry.get("handle") or ""
+        marker = "/listing/"
+        if marker in handle:
+            tail = handle.split(marker, 1)[1]
+            listing_id = tail.split("/", 1)[0].split("?", 1)[0].strip()
+            if listing_id.isdigit():
+                return listing_id
+    return None
+
+
 def create_order(
     shop_id: str,
     external_id: str,
