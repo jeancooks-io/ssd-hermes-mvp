@@ -1,8 +1,10 @@
 """
 printify_client.py — Minimal Printify API client for Hermes MVP.
 
-Scope: authentication, store discovery, blueprint/provider/variant lookup.
-Out of scope: product creation, publishing, order submission, webhooks.
+Scope: authentication, store discovery, blueprint/provider/variant lookup,
+product creation, publishing, and fulfillment order creation (on-hold, never
+sent to production by this client).
+Out of scope: sending orders to production, webhooks.
 
 Usage:
     from printify_client import get_shop_id, get_blueprints, get_print_providers, get_variants
@@ -249,6 +251,72 @@ def create_product(
 
     result = _post(f"/shops/{shop_id}/products.json", body)
     logger.debug("[printify] product created, id=%s", result.get("id"))
+    return result
+
+
+def get_product(shop_id: str, product_id: str) -> dict:
+    """
+    GET /v1/shops/{shop_id}/products/{product_id}.json
+
+    Returns the full Printify product object, including its `variants` list
+    (each with `id` and `is_enabled`). Used at order time to resolve a valid,
+    enabled variant id for a fulfillment line item.
+    """
+    return _get(f"/shops/{shop_id}/products/{product_id}.json")
+
+
+def create_order(
+    shop_id: str,
+    external_id: str,
+    line_items: list[dict],
+    address_to: dict,
+    shipping_method: int = 1,
+    send_shipping_notification: bool = False,
+) -> dict:
+    """
+    Create a Printify fulfillment order.
+
+    POST /v1/shops/{shop_id}/orders.json
+
+    Parameters
+    ----------
+    shop_id                     Printify shop/store id (string).
+    external_id                 Our own order id (we use the Etsy receipt id) —
+                                Printify treats this as the external reference.
+    line_items                  List of {"product_id", "variant_id", "quantity"}.
+    address_to                  Shipping address dict (Printify's `address_to` shape).
+    shipping_method             1 = standard (Printify default).
+    send_shipping_notification  Leave False during testing.
+
+    SAFETY / TEST MODE (important)
+    ------------------------------
+    This endpoint creates the order in Printify in an *on-hold* state. It does
+    NOT charge or send the order to production. Production is only started by a
+    SEPARATE call to POST /v1/shops/{shop_id}/orders/{order_id}/send_to_production.json,
+    which this client intentionally does NOT implement. Therefore creating an
+    order here is the safest testable mode: nothing is printed or shipped until
+    a human (or a later, deliberate step) sends it to production. Keeping the
+    Printify shop on manual order approval provides a second safeguard.
+
+    Returns the API response dict (includes the created order `id`).
+    Raises PrintifyAPIError on non-2xx.
+    """
+    body = {
+        "external_id": external_id,
+        "label": external_id,
+        "line_items": line_items,
+        "shipping_method": shipping_method,
+        "send_shipping_notification": send_shipping_notification,
+        "address_to": address_to,
+    }
+    result = _post(f"/shops/{shop_id}/orders.json", body)
+    logger.debug(
+        "[printify] order created (on-hold, NOT sent to production): "
+        "external_id=%s order_id=%s shop=%s",
+        external_id,
+        result.get("id"),
+        shop_id,
+    )
     return result
 
 

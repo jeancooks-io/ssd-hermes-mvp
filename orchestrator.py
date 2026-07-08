@@ -9,7 +9,7 @@ from task_utils import update_task_status
 from approval_utils import create_approval
 from agents.asset_agent import generate_design_asset
 from agents.etsy_agent import handle_listing_draft, handle_etsy_publish
-from agents.printify_agent import handle_printify
+from agents.printify_agent import handle_printify, handle_printify_order
 from asset_repository import insert_asset_record
 from db import SessionLocal
 from models import Event as EventModel
@@ -379,6 +379,39 @@ def process_pending_events():
                     f"[Orchestrator] Printify product creation failed for task {event.task_id}: {error}"
                 )
                 update_task_status(event.task_id, "printify_product_failed")
+                mark_event_done(event.id)
+
+            elif event.event_type == "etsy.sale_received":
+                # Post-sale stage: a paid Etsy order (real or seeded-test) arrived.
+                # Drive Printify fulfillment. Real Printify order creation happens
+                # ONLY here — never from listing creation or any earlier step.
+                payload = json.loads(event.payload) if isinstance(event.payload, str) else event.payload
+                print(
+                    f"[Orchestrator] Etsy sale received for task {event.task_id} "
+                    f"(receipt={payload.get('receipt_id')} origin={payload.get('origin')}) "
+                    f"— creating Printify fulfillment order"
+                )
+                update_task_status(event.task_id, "etsy_sale_received")
+                handle_printify_order(event)
+                mark_event_done(event.id)
+
+            elif event.event_type == "printify.order_created":
+                payload = json.loads(event.payload) if isinstance(event.payload, str) else event.payload
+                print(
+                    f"[Orchestrator] Printify fulfillment order created for task {event.task_id} "
+                    f"(receipt={payload.get('receipt_id')} "
+                    f"printify_order_id={payload.get('printify_order_id')})"
+                )
+                update_task_status(event.task_id, "printify_order_created")
+                mark_event_done(event.id)
+
+            elif event.event_type == "printify.order_failed":
+                payload = json.loads(event.payload) if isinstance(event.payload, str) else event.payload
+                error = payload.get("error", "unknown")
+                print(
+                    f"[Orchestrator] Printify fulfillment order failed for task {event.task_id}: {error}"
+                )
+                update_task_status(event.task_id, "printify_order_failed")
                 mark_event_done(event.id)
 
             elif event.event_type == "design.rejected":
