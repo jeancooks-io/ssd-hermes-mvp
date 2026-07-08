@@ -604,7 +604,7 @@ publish_event(
     task_id=task_id,
 )
 
-run_orch("listing.approved → printify.product_created → task: printify_product_created", max_passes=8)
+run_orch("listing.approved → printify.product_created → etsy.listing_created → task: etsy_listing_created", max_passes=12)
 
 db = SessionLocal()
 a2_refreshed = db.query(Approval).filter(Approval.id == approval2.id).first() if approval2 else None
@@ -615,19 +615,26 @@ task_final = db.query(Task).filter(Task.id == task_id).first()
 final_status = task_final.status if task_final else ""
 
 # Architecture: design approved -> Printify product draft -> Etsy listing -> Etsy sale -> fulfillment
-# The correct terminal state for the pre-sale supervised test is printify_product_created.
-# listing_approved is accepted as a fallback only if the Printify agent has not yet run
-# (e.g. running against an old DB without the Printify path wired).
-ACCEPTABLE_FINAL_STATES = {"printify_product_created", "listing_approved"}
-check("15. Task final status=printify_product_created",
+# The correct terminal state for the pre-sale supervised test is etsy_listing_created.
+# Earlier states are accepted as fallbacks with a warning so the test still surfaces
+# partial-path failures clearly without hard-crashing on every intermediate state.
+ACCEPTABLE_FINAL_STATES = {
+    "etsy_listing_created",        # ← expected pass
+    "printify_product_created",    # Etsy publish not yet reached — warning
+    "listing_approved",            # Printify not yet reached — warning
+}
+check("15. Task final status=etsy_listing_created",
       final_status in ACCEPTABLE_FINAL_STATES,
       final_status)
 
-if final_status == "printify_product_created":
-    print("  ✓ Printify product draft created — architecture milestone reached.")
+if final_status == "etsy_listing_created":
+    print("  ✓ Etsy listing created — full pre-sale architecture milestone reached.")
+elif final_status == "printify_product_created":
+    print("  ⚠ Task stopped at printify_product_created. Etsy publish may not have run.")
+    print("    Expected: etsy_listing_created. Check orchestrator wiring or Printify publish logs.")
 elif final_status == "listing_approved":
     print("  ⚠ Task stopped at listing_approved. Printify agent may not have run.")
-    print("    Expected: printify_product_created. Check orchestrator wiring.")
+    print("    Expected: etsy_listing_created. Check orchestrator wiring.")
 db.close()
 
 # ─── STAGE 11b: Printify product_created event ────────────────────────────────
@@ -677,10 +684,57 @@ if ppc_payload.get("printify_product_id"):
 db.close()
 
 
-# ─── STAGE 12: No etsy.* events ───────────────────────────────────────────────
+# ─── STAGE 11c: Etsy listing_created event ───────────────────────────────────
 print()
 print("=" * 60)
-print("STAGE 12: Verify no etsy.* events")
+print("STAGE 11c: Etsy listing created via Printify")
+print("=" * 60)
+
+db = SessionLocal()
+elc_ev = (
+    db.query(Event)
+    .filter(Event.task_id == task_id, Event.event_type == "etsy.listing_created")
+    .order_by(Event.id.desc())
+    .first()
+)
+elf_ev = (
+    db.query(Event)
+    .filter(Event.task_id == task_id, Event.event_type == "etsy.listing_failed")
+    .order_by(Event.id.desc())
+    .first()
+)
+
+if elf_ev and elf_ev.payload:
+    try:
+        elf_data = json.loads(elf_ev.payload)
+    except Exception:
+        elf_data = {}
+    print(f"  ✗ etsy.listing_failed: {elf_data.get('error', '(no error detail)')}")
+
+elc_payload = {}
+if elc_ev and elc_ev.payload:
+    try:
+        elc_payload = json.loads(elc_ev.payload)
+    except Exception:
+        elc_payload = {}
+
+check("15c. etsy.listing_created event emitted",
+      bool(elc_payload),
+      f"printify_product_id={elc_payload.get('printify_product_id', '?')}")
+
+if elc_payload.get("printify_product_id"):
+    print(f"  printify_product_id  : {elc_payload['printify_product_id']}")
+    print(f"  printify_shop_id     : {elc_payload.get('printify_shop_id', '?')}")
+    print(f"  listing_draft_id     : {elc_payload.get('listing_draft_id', '?')}")
+    print(f"  etsy_listing_row_id  : {elc_payload.get('etsy_listing_row_id', '?')}")
+    print(f"  title                : {elc_payload.get('title', '?')[:60]}")
+db.close()
+
+
+# ─── STAGE 12: Etsy event audit ───────────────────────────────────────────────
+print()
+print("=" * 60)
+print("STAGE 12: Etsy event audit")
 print("=" * 60)
 
 db = SessionLocal()
@@ -689,9 +743,13 @@ etsy_events = (
     .filter(Event.task_id == task_id, Event.event_type.like("etsy.%"))
     .all()
 )
-check("16. Zero etsy.* events emitted",
-      len(etsy_events) == 0,
-      f"{len(etsy_events)} found")
+# Expect exactly etsy.listing_created; etsy.listing_failed is a known failure path.
+etsy_created_count = sum(1 for e in etsy_events if e.event_type == "etsy.listing_created")
+etsy_failed_count  = sum(1 for e in etsy_events if e.event_type == "etsy.listing_failed")
+check("16. etsy.listing_created emitted (and no unexpected etsy.* events)",
+      etsy_created_count >= 1 and etsy_failed_count == 0,
+      f"listing_created={etsy_created_count} listing_failed={etsy_failed_count} "
+      f"total_etsy_events={len(etsy_events)}")
 
 # Final product_type check across all key events
 event_types_to_check = [
@@ -772,7 +830,7 @@ db.close()
 # ─── SUMMARY TABLE ────────────────────────────────────────────────────────────
 print()
 print("=" * 60)
-print("17-CHECK SUMMARY")
+print("18-CHECK SUMMARY")
 print("=" * 60)
 
 CHECK_LABELS = {
@@ -790,9 +848,10 @@ CHECK_LABELS = {
     "12. Second listing_drafts row created (old row preserved)":      "12",
     "13. New pending listing_draft approval created":                 "13",
     "14. /approve_listing: approve_task returned True":               "14",
-    "15. Task final status=printify_product_created":                 "15",
-    "15b. printify.product_created event emitted":                     "15b",
-    "16. Zero etsy.* events emitted":                                 "16",
+    "15. Task final status=etsy_listing_created":                     "15",
+    "15b. printify.product_created event emitted":                    "15b",
+    "15c. etsy.listing_created event emitted":                        "15c",
+    "16. etsy.listing_created emitted (and no unexpected etsy.* events)": "16",
     "17. product_type=stickers throughout all key events":            "17",
 }
 
