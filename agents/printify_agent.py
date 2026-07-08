@@ -177,6 +177,10 @@ def handle_printify(event):
         if not title:
             raise ValueError(f"Listing draft {draft.id} for task {task_id} has no title.")
 
+        # Extract scalar IDs now, while the session is open.
+        # These primitives are safe to use after db.close().
+        draft_id = draft.id
+
         # Parse tags from JSON string stored in listing draft
         tags = []
         if draft.tags_json:
@@ -194,12 +198,16 @@ def handle_printify(event):
         if not asset.image_path:
             raise ValueError(f"Asset {asset.id} for task {task_id} has no image_path.")
 
+        # Extract scalar IDs/paths now, while the session is open.
+        asset_id_val = asset.id
+        image_path_val = asset.image_path
+
         logger.info(
             "[printify_agent] task %s — draft=%s, asset=%s, image=%s",
             task_id,
-            draft.id,
-            asset.id,
-            asset.image_path,
+            draft_id,
+            asset_id_val,
+            image_path_val,
         )
 
         # ── 3. Resolve shop + blueprint + provider ─────────────────────────────
@@ -212,8 +220,8 @@ def handle_printify(event):
 
         # ── 5. Upload image to Printify library ───────────────────────────────
         import os
-        file_name = os.path.basename(asset.image_path)
-        image_obj = upload_image(file_name, asset.image_path)
+        file_name = os.path.basename(image_path_val)
+        image_obj = upload_image(file_name, image_path_val)
         image_src_id = image_obj["id"]
         logger.info("[printify_agent] image uploaded: printify_image_id=%s", image_src_id)
 
@@ -240,8 +248,8 @@ def handle_printify(event):
         record_id = _record_product(
             db=db,
             task_id=task_id,
-            listing_draft_id=draft.id,
-            asset_id=asset.id,
+            listing_draft_id=draft_id,
+            asset_id=asset_id_val,
             shop_id=shop_id,
             blueprint_id=blueprint_id,
             provider_id=provider_id,
@@ -293,8 +301,8 @@ def handle_printify(event):
             "printify_shop_id": str(shop_id),
             "blueprint_id": blueprint_id,
             "print_provider_id": provider_id,
-            "listing_draft_id": draft.id,
-            "asset_id": asset.id,
+            "listing_draft_id": draft_id,
+            "asset_id": asset_id_val,
             "title": title,
         },
         task_id=task_id,
