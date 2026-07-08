@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey, Float
+from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey, Float, UniqueConstraint
 from sqlalchemy.sql import func
 from db import Base
 
@@ -212,4 +212,49 @@ class EtsyListing(Base):
     # publish_requested | published | failed
     publish_response_json = Column(Text, nullable=True)  # full Printify publish response
     title = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class PrintifyOrder(Base):
+    """
+    Records Printify fulfillment orders created from an Etsy paid-order (sale)
+    event. One row per Etsy receipt.
+
+    This is the order/fulfillment-state table for the post-sale stage:
+        Etsy listing -> Etsy sale -> Printify order fulfillment
+
+    Idempotency
+    -----------
+    etsy_receipt_id is UNIQUE. A duplicate order-paid event for the same Etsy
+    receipt cannot create a second Printify order — the intake path checks for
+    an existing row keyed on this receipt id before doing any work, and the DB
+    constraint is the backstop.
+
+    origin
+    ------
+    'live'        — created from a real Etsy webhook / order-paid event.
+    'seeded_test' — created by the synthetic seed path (seed_etsy_sale.py).
+                    Seeded rows are unmistakably marked so a seeded order can
+                    never be confused with a real buyer order.
+    """
+    __tablename__ = "printify_orders"
+    __table_args__ = (
+        UniqueConstraint("etsy_receipt_id", name="uq_printify_orders_receipt"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True)
+    etsy_receipt_id = Column(String, nullable=False)            # idempotency key (unique)
+    etsy_listing_id = Column(String, nullable=True)             # Etsy listing id from the sale line item
+    printify_product_id = Column(String, nullable=True)         # mapped Printify product id
+    printify_shop_id = Column(String, nullable=True)
+    printify_order_id = Column(String, nullable=True)           # Printify's order id after creation
+    quantity = Column(Integer, nullable=True, default=1)
+    origin = Column(String, nullable=False, default="live")     # live | seeded_test
+    status = Column(String, nullable=False, default="received")
+    # received | submitted | failed
+    line_items_json = Column(Text, nullable=True)               # resolved Printify line items
+    raw_receipt_json = Column(Text, nullable=True)              # full inbound Etsy receipt payload
+    raw_response_json = Column(Text, nullable=True)             # full Printify order response
+    error = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())

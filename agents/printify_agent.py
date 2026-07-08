@@ -364,3 +364,181 @@ def handle_printify(event):
         f"[Printify Agent] product draft created — task={task_id} "
         f"printify_id={printify_product_id} shop={shop_id}"
     )
+
+
+# ── Fulfillment: Etsy sale -> Printify order ─────────────────────────────────
+
+def handle_printify_order(event):
+    """
+    Create a Printify fulfillment order from an `etsy.sale_received` event.
+
+    Triggered by the orchestrator ONLY on etsy.sale_received — never from
+    listing creation or any earlier step. This is the sole place a real
+    Printify order is submitted.
+
+    Safety
+    ------
+    Uses printify_client.create_order(), which creates the order in Printify's
+    *on-hold* state and NEVER sends it to production (see create_order docstring).
+    When `dry_run` is set (offline/seeded runs) or no PRINTIFY_API_KEY is
+    configured, the live POST is skipped and a synthetic response is recorded so
+    the flow is fully exercisable without touching Printify.
+
+    Idempotency
+    -----------
+    Re-checks the printify_orders row: if it already has a printify_order_id /
+    status='submitted', it does not submit again. The intake path
+    (etsy_order_agent) is the primary idempotency gate (unique receipt id); this
+    is the belt-and-suspenders backstop at the fulfillment stage.
+    """
+    import os
+    from bus import publish_event as _publish_event
+    from db import SessionLocal as _SessionLocal
+    from models import PrintifyOrder
+    from config import PRINTIFY_API_KEY
+    from printify_client import PrintifyAPIError, PrintifyConfigError, create_order, get_product
+
+    payload = json.loads(event.payload) if isinstance(event.payload, str) else event.payload
+    task_id = payload.get("task_id") or event.task_id
+    receipt_id = payload.get("receipt_id")
+    row_id = payload.get("printify_order_row_id")
+    origin = payload.get("origin", "live")
+    dry_run = bool(payload.get("dry_run")) or not PRINTIFY_API_KEY
+    line_items = payload.get("line_items") or []
+    shop_id = payload.get("printify_shop_id")
+    address_to = payload.get("address_to") or {}
+
+    def _fail(reason):
+        logger.error(
+            "[printify_agent] order creation failed for receipt=%s task=%s: %s",
+            receipt_id, task_id, reason,
+        )
+        db = _SessionLocal()
+        try:
+            row = db.query(PrintifyOrder).filter(PrintifyOrder.id == row_id).first()
+            if row:
+                row.status = "failed"
+                row.error = str(reason)
+                db.commit()
+        finally:
+            db.close()
+        _publish_event(
+            event_type="printify.order_failed",
+            source_agent="printify_agent",
+            payload={
+                "task_id": task_id,
+                "receipt_id": receipt_id,
+                "printify_order_row_id": row_id,
+                "origin": origin,
+                "error": str(reason),
+            },
+            task_id=task_id,
+        )
+
+    # ── Idempotency backstop ────────────────────────────────────────────────
+    db = _SessionLocal()
+    try:
+        row = db.query(PrintifyOrder).filter(PrintifyOrder.id == row_id).first()
+        if row is None:
+            db.close()
+            return _fail(f"printify_orders row id={row_id} not found")
+        if row.status == "submitted" and row.printify_order_id:
+            logger.info(
+                "[printify_agent] receipt %s already fulfilled "
+                "(printify_order_id=%s) — skipping duplicate order.",
+                receipt_id, row.printify_order_id,
+            )
+            db.close()
+            return
+    finally:
+        try:
+            db.close()
+        except Exception:
+            pass
+
+    # ── Validate we have something to fulfill ───────────────────────────────
+    usable = [li for li in line_items if li.get("product_id") and li.get("variant_id") is not None]
+    if not usable:
+        return _fail(
+            f"no usable line items for receipt {receipt_id} "
+            f"(unmapped listing ids: {payload.get('unmapped_listing_ids')})"
+        )
+
+    # ── Resolve any missing variant ids via a live product fetch ────────────
+    if not dry_run:
+        for li in usable:
+            if li.get("variant_id") is None:
+                try:
+                    product = get_product(shop_id, li["product_id"])
+                    enabled = [v for v in product.get("variants", []) if v.get("is_enabled")]
+                    if enabled:
+                        li["variant_id"] = enabled[0]["id"]
+                except (PrintifyAPIError, PrintifyConfigError) as exc:
+                    return _fail(f"variant resolution failed: {exc}")
+
+    # ── Create the order (or synthesize in dry-run) ─────────────────────────
+    external_id = f"etsy-{receipt_id}"
+    try:
+        if dry_run:
+            response = {
+                "id": f"SEEDED-DRYRUN-{receipt_id}",
+                "dry_run": True,
+                "note": "Synthetic Printify order response — no live API call made.",
+                "line_items": usable,
+            }
+            logger.info(
+                "[printify_agent] DRY-RUN order for receipt=%s (no live Printify call). "
+                "synthetic printify_order_id=%s",
+                receipt_id, response["id"],
+            )
+        else:
+            response = create_order(
+                shop_id=shop_id,
+                external_id=external_id,
+                line_items=usable,
+                address_to=address_to,
+            )
+    except (PrintifyAPIError, PrintifyConfigError) as exc:
+        return _fail(f"Printify create_order failed: {exc}")
+    except Exception as exc:  # noqa: BLE001 — record any unexpected error on the row
+        return _fail(f"unexpected error during order creation: {exc}")
+
+    printify_order_id = str(response.get("id")) if response.get("id") is not None else None
+
+    db = _SessionLocal()
+    try:
+        row = db.query(PrintifyOrder).filter(PrintifyOrder.id == row_id).first()
+        if row:
+            row.printify_order_id = printify_order_id
+            row.status = "submitted"
+            row.raw_response_json = json.dumps(response)
+            db.commit()
+    finally:
+        db.close()
+
+    logger.info(
+        "[printify_agent] Printify order created (on-hold) — receipt=%s "
+        "printify_order_id=%s origin=%s dry_run=%s",
+        receipt_id, printify_order_id, origin, dry_run,
+    )
+    print(
+        f"[Printify Agent] fulfillment order created — receipt={receipt_id} "
+        f"printify_order_id={printify_order_id} origin={origin} dry_run={dry_run} "
+        f"(ON-HOLD, not sent to production)"
+    )
+
+    _publish_event(
+        event_type="printify.order_created",
+        source_agent="printify_agent",
+        payload={
+            "task_id": task_id,
+            "receipt_id": receipt_id,
+            "printify_order_row_id": row_id,
+            "printify_order_id": printify_order_id,
+            "printify_shop_id": shop_id,
+            "origin": origin,
+            "dry_run": dry_run,
+            "line_items": usable,
+        },
+        task_id=task_id,
+    )
