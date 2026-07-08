@@ -43,12 +43,13 @@ logger = logging.getLogger(__name__)
 DEFAULT_BLUEPRINT_ID = 12          # Bella+Canvas 3001
 DEFAULT_PROVIDER_ID = PREFERRED_PROVIDER_ID   # 99 = Printify Choice
 
-# Safe default variant ids for Bella+Canvas 3001 via Printify Choice (provider 99).
-# These represent the 6 most common size/color combos: Black and White in S/M/L/XL.
-# Source: Printify catalog as of 2026. Verify with scripts/validate_printify.py if needed.
-# To use all available variants instead, set DEFAULT_VARIANT_IDS = None and
-# handle_printify will call get_variants() to fetch the full list.
-DEFAULT_VARIANT_IDS = None   # None = auto-fetch all enabled variants from API
+# Maximum variants Printify allows per product draft (API enforced).
+# Printify returns error code 8251 if this is exceeded.
+PRINTIFY_MAX_VARIANTS = 100
+
+# Target variant count to keep well inside the limit.
+# We cap at 50: enough to cover common sizes/colors, small enough to never hit 8251.
+VARIANT_CAP = 50
 
 
 def _get_asset_for_task(db, task_id) -> "Asset | None":
@@ -63,8 +64,26 @@ def _get_asset_for_task(db, task_id) -> "Asset | None":
 
 def _select_variants(blueprint_id: int, provider_id: int) -> list[int]:
     """
-    Fetch available variants and return all enabled variant ids.
-    Raises ValueError if no variants are returned.
+    Fetch available variants and return a deterministic capped subset.
+
+    Selection rule (in order):
+    1. Fetch all variants from Printify for blueprint+provider.
+    2. Keep only variants where is_available=True (or key absent, treated as True).
+    3. Cap to VARIANT_CAP (50) by taking the first N variants in API-returned order.
+       Printify returns variants in a consistent order (size asc, color asc).
+       Taking the first 50 covers the most common sizes and a broad color range.
+    4. Raise ValueError if zero available variants remain after filtering.
+
+    Why 50 and not all:
+    - Printify enforces a hard limit of 100 enabled variants (error 8251).
+    - "All variants" for popular blueprints (e.g. BC3001 via Printify Choice)
+      can exceed 200+. Capping at 50 keeps us well inside the limit while
+      covering all standard sizes (S-3XL) in the most common colors.
+
+    Product-type note:
+    - This path is currently only exercised for t-shirt blueprints (12, 145).
+    - Other product types are not blocked here, but variant selection has only
+      been validated for blueprint 12 (Bella+Canvas 3001) via provider 99.
     """
     logger.info(
         "[printify_agent] fetching variants for blueprint=%s provider=%s",
@@ -73,19 +92,34 @@ def _select_variants(blueprint_id: int, provider_id: int) -> list[int]:
     )
     variants_data = get_variants(blueprint_id, provider_id)
 
-    # The variants endpoint returns a dict with a 'variants' key
+    # The variants endpoint may return a dict with a 'variants' key or a bare list
     if isinstance(variants_data, dict):
         variants_list = variants_data.get("variants", [])
     else:
-        variants_list = variants_data
+        variants_list = variants_data if isinstance(variants_data, list) else []
 
-    enabled = [v["id"] for v in variants_list if v.get("is_available", True)]
-    if not enabled:
+    available = [v["id"] for v in variants_list if v.get("is_available", True)]
+    if not available:
         raise ValueError(
             f"No available variants for blueprint {blueprint_id} provider {provider_id}."
         )
-    logger.info("[printify_agent] selected %d variant(s)", len(enabled))
-    return enabled
+
+    # Cap to VARIANT_CAP; take first N in API order (size asc, color asc)
+    capped = available[:VARIANT_CAP]
+
+    logger.info(
+        "[printify_agent] variant selection: total_available=%d capped_to=%d (limit=%d)",
+        len(available),
+        len(capped),
+        VARIANT_CAP,
+    )
+    if len(available) > VARIANT_CAP:
+        logger.info(
+            "[printify_agent] %d variants dropped to stay under Printify %d-variant limit",
+            len(available) - VARIANT_CAP,
+            PRINTIFY_MAX_VARIANTS,
+        )
+    return capped
 
 
 def _record_product(
@@ -173,8 +207,8 @@ def handle_printify(event):
         blueprint_id = DEFAULT_BLUEPRINT_ID
         provider_id = DEFAULT_PROVIDER_ID
 
-        # ── 4. Select variants ────────────────────────────────────────────────
-        variant_ids = DEFAULT_VARIANT_IDS or _select_variants(blueprint_id, provider_id)
+        # ── 4. Select variants (capped to VARIANT_CAP, never exceeds PRINTIFY_MAX_VARIANTS) ──
+        variant_ids = _select_variants(blueprint_id, provider_id)
 
         # ── 5. Upload image to Printify library ───────────────────────────────
         import os
