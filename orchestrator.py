@@ -8,7 +8,7 @@ from agents.niche_discovery_agent import handle_niche_discovery
 from task_utils import update_task_status
 from approval_utils import create_approval
 from agents.asset_agent import generate_design_asset
-from agents.etsy_agent import handle_listing_draft
+from agents.etsy_agent import handle_listing_draft, handle_etsy_publish
 from agents.printify_agent import handle_printify
 from asset_repository import insert_asset_record
 from db import SessionLocal
@@ -346,9 +346,30 @@ def process_pending_events():
                 payload = json.loads(event.payload) if isinstance(event.payload, str) else event.payload
                 printify_id = payload.get("printify_product_id", "?")
                 print(
-                    f"[Orchestrator] Printify product created for task {event.task_id} "                    f"(printify_id={printify_id})"
+                    f"[Orchestrator] Printify product created for task {event.task_id} "
+                    f"(printify_id={printify_id}) — publishing to Etsy via Printify"
                 )
                 update_task_status(event.task_id, "printify_product_created")
+                handle_etsy_publish(event)
+                mark_event_done(event.id)
+
+            elif event.event_type == "etsy.listing_created":
+                payload = json.loads(event.payload) if isinstance(event.payload, str) else event.payload
+                printify_id = payload.get("printify_product_id", "?")
+                print(
+                    f"[Orchestrator] Etsy listing created for task {event.task_id} "
+                    f"(printify_product_id={printify_id})"
+                )
+                update_task_status(event.task_id, "etsy_listing_created")
+                mark_event_done(event.id)
+
+            elif event.event_type == "etsy.listing_failed":
+                payload = json.loads(event.payload) if isinstance(event.payload, str) else event.payload
+                error = payload.get("error", "unknown")
+                print(
+                    f"[Orchestrator] Etsy listing publish failed for task {event.task_id}: {error}"
+                )
+                update_task_status(event.task_id, "etsy_listing_failed")
                 mark_event_done(event.id)
 
             elif event.event_type == "printify.product_failed":

@@ -62,28 +62,46 @@ def _get_asset_for_task(db, task_id) -> "Asset | None":
     )
 
 
+# ── Intentional POD variant rule ─────────────────────────────────────────────
+# For supported t-shirt blueprints (12, 145) via Printify Choice (provider 99):
+# Enable exactly the variants that cover the 5 standard retail sizes (S/M/L/XL/2XL)
+# in the 2 highest-converting base colors (Black and White).
+# That is a maximum of 10 variants — well inside the 100-variant Printify limit.
+#
+# Why these sizes: S–2XL covers >95% of POD t-shirt orders. 3XL/4XL have low
+# volume and some providers charge a surcharge; they are excluded by default.
+# Why Black + White: the two highest-selling unisex POD colorways. Additional
+# colors can be added per-listing after the first sale validates the niche.
+#
+# Product-type limitation (explicit):
+# This intentional variant selection is implemented ONLY for t-shirt blueprints
+# (blueprint_id in TSHIRT_BLUEPRINT_IDS). Other product types fall back to the
+# defensive 50-cap rule and log a warning. Extend this dict when adding new types.
+
+TARGET_SIZES = {"s", "m", "l", "xl", "2xl", "xxl"}     # normalized: lowercase, no spaces
+TARGET_COLORS = {"black", "white"}                       # normalized: lowercase
+
+
+def _normalize(s: str) -> str:
+    """Lowercase, strip spaces and hyphens for fuzzy matching variant titles."""
+    return s.lower().replace(" ", "").replace("-", "").replace("/", "")
+
+
 def _select_variants(blueprint_id: int, provider_id: int) -> list[int]:
     """
-    Fetch available variants and return a deterministic capped subset.
+    Return an intentional, publishable subset of variant ids for the given blueprint/provider.
 
-    Selection rule (in order):
-    1. Fetch all variants from Printify for blueprint+provider.
-    2. Keep only variants where is_available=True (or key absent, treated as True).
-    3. Cap to VARIANT_CAP (50) by taking the first N variants in API-returned order.
-       Printify returns variants in a consistent order (size asc, color asc).
-       Taking the first 50 covers the most common sizes and a broad color range.
-    4. Raise ValueError if zero available variants remain after filtering.
+    For t-shirt blueprints (12, 145):
+      Select variants whose title matches (TARGET_SIZES × TARGET_COLORS).
+      This gives up to 10 variants: S/M/L/XL/2XL in Black and White.
+      If fewer than 2 matches are found (e.g. provider doesn't return color info),
+      fall back to the defensive 50-cap rule and log a warning.
 
-    Why 50 and not all:
-    - Printify enforces a hard limit of 100 enabled variants (error 8251).
-    - "All variants" for popular blueprints (e.g. BC3001 via Printify Choice)
-      can exceed 200+. Capping at 50 keeps us well inside the limit while
-      covering all standard sizes (S-3XL) in the most common colors.
+    For all other blueprints:
+      Fall back to 50-cap rule (API order) and log a warning that intentional
+      variant selection is not yet implemented for this product type.
 
-    Product-type note:
-    - This path is currently only exercised for t-shirt blueprints (12, 145).
-    - Other product types are not blocked here, but variant selection has only
-      been validated for blueprint 12 (Bella+Canvas 3001) via provider 99.
+    Raises ValueError if zero variants are available after all filtering.
     """
     logger.info(
         "[printify_agent] fetching variants for blueprint=%s provider=%s",
@@ -92,34 +110,68 @@ def _select_variants(blueprint_id: int, provider_id: int) -> list[int]:
     )
     variants_data = get_variants(blueprint_id, provider_id)
 
-    # The variants endpoint may return a dict with a 'variants' key or a bare list
     if isinstance(variants_data, dict):
         variants_list = variants_data.get("variants", [])
     else:
         variants_list = variants_data if isinstance(variants_data, list) else []
 
-    available = [v["id"] for v in variants_list if v.get("is_available", True)]
+    available = [v for v in variants_list if v.get("is_available", True)]
     if not available:
         raise ValueError(
             f"No available variants for blueprint {blueprint_id} provider {provider_id}."
         )
 
-    # Cap to VARIANT_CAP; take first N in API order (size asc, color asc)
-    capped = available[:VARIANT_CAP]
+    # ── Intentional path: t-shirt blueprints only ──────────────────────────────
+    if blueprint_id in TSHIRT_BLUEPRINT_IDS:
+        matched = []
+        for v in available:
+            title = _normalize(v.get("title", ""))
+            # Variant title format from Printify: "Black / S", "White / XL", etc.
+            # After normalize: "black/s", "white/xl" — check both parts present.
+            has_color = any(c in title for c in TARGET_COLORS)
+            has_size  = any(
+                _normalize(sz) in title
+                for sz in TARGET_SIZES
+            )
+            if has_color and has_size:
+                matched.append(v["id"])
 
-    logger.info(
-        "[printify_agent] variant selection: total_available=%d capped_to=%d (limit=%d)",
-        len(available),
-        len(capped),
-        VARIANT_CAP,
-    )
-    if len(available) > VARIANT_CAP:
-        logger.info(
-            "[printify_agent] %d variants dropped to stay under Printify %d-variant limit",
-            len(available) - VARIANT_CAP,
-            PRINTIFY_MAX_VARIANTS,
+        if len(matched) >= 2:
+            logger.info(
+                "[printify_agent] intentional variant selection (t-shirt): "
+                "matched=%d (sizes=%s, colors=%s)",
+                len(matched),
+                sorted(TARGET_SIZES),
+                sorted(TARGET_COLORS),
+            )
+            return matched
+
+        # Fallback: matching failed (unexpected variant title format)
+        logger.warning(
+            "[printify_agent] intentional variant matching returned %d results "
+            "(expected >=2) for blueprint %d — falling back to 50-cap rule. "
+            "Check variant title format in Printify API response.",
+            len(matched),
+            blueprint_id,
         )
-    return capped
+
+    else:
+        logger.warning(
+            "[printify_agent] intentional variant selection not implemented for "
+            "blueprint %d — using 50-cap fallback. Add to TSHIRT_BLUEPRINT_IDS "
+            "or implement a dedicated rule for this product type.",
+            blueprint_id,
+        )
+
+    # ── Defensive fallback: cap to VARIANT_CAP ─────────────────────────────────
+    fallback_ids = [v["id"] for v in available[:VARIANT_CAP]]
+    logger.info(
+        "[printify_agent] variant fallback: total_available=%d capped_to=%d (limit=%d)",
+        len(available),
+        len(fallback_ids),
+        PRINTIFY_MAX_VARIANTS,
+    )
+    return fallback_ids
 
 
 def _record_product(
