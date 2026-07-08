@@ -144,3 +144,130 @@ def handle_listing_draft(event):
     )
 
     return draft_id
+
+
+def handle_etsy_publish(event):
+    """
+    Triggered by the orchestrator on printify.product_created.
+
+    Publishes the Printify product to the connected Etsy sales channel using
+    Printify's publish endpoint (POST /v1/shops/{shop_id}/products/{product_id}/publish.json).
+
+    This does NOT require a separate Etsy API key. Printify manages the Etsy
+    connection on our behalf. The Etsy listing will appear in ShiftStudioDesigns
+    as a new listing after publish succeeds.
+
+    Architecture note:
+    - This is step 3 of: design approved -> Printify draft -> Etsy listing -> sale -> fulfillment
+    - Etsy order fulfillment is NOT triggered here. It happens when a buyer places an order.
+
+    Idempotency:
+    - Records each publish attempt in etsy_listings table.
+    - Does not re-publish if a successful record already exists for this printify_product_id.
+    """
+    import json as _json
+    from printify_client import PrintifyAPIError, PrintifyConfigError, publish_product
+    from models import EtsyListing, PrintifyProduct as _PP
+
+    payload = _json.loads(event.payload) if isinstance(event.payload, str) else event.payload
+    task_id = payload.get("task_id") or event.task_id
+    printify_product_id = payload.get("printify_product_id")
+    printify_shop_id = payload.get("printify_shop_id")
+    listing_draft_id = payload.get("listing_draft_id")
+    title = payload.get("title", "")
+
+    if not printify_product_id:
+        print(f"[Etsy Agent] ERROR: printify.product_created payload missing printify_product_id for task {task_id}")
+        publish_event(
+            event_type="etsy.listing_failed",
+            source_agent="etsy_agent",
+            payload={"task_id": task_id, "error": "missing printify_product_id"},
+            task_id=task_id,
+        )
+        return
+
+    if not printify_shop_id:
+        print(f"[Etsy Agent] ERROR: printify.product_created payload missing printify_shop_id for task {task_id}")
+        publish_event(
+            event_type="etsy.listing_failed",
+            source_agent="etsy_agent",
+            payload={"task_id": task_id, "error": "missing printify_shop_id"},
+            task_id=task_id,
+        )
+        return
+
+    db = SessionLocal()
+    try:
+        # ── Idempotency check ──────────────────────────────────────────────────
+        existing = (
+            db.query(EtsyListing)
+            .filter(
+                EtsyListing.printify_product_id == printify_product_id,
+                EtsyListing.status == "published",
+            )
+            .first()
+        )
+        if existing:
+            print(
+                f"[Etsy Agent] Already published printify_product_id={printify_product_id} "
+                f"(etsy_listing row id={existing.id}) — skipping duplicate publish."
+            )
+            db.close()
+            return
+
+        # ── Call Printify publish endpoint ─────────────────────────────────────
+        try:
+            result = publish_product(printify_shop_id, printify_product_id)
+            status = "published"
+            error_msg = None
+        except (PrintifyAPIError, PrintifyConfigError) as exc:
+            result = {}
+            status = "failed"
+            error_msg = str(exc)
+            print(f"[Etsy Agent] Printify publish failed for task {task_id}: {error_msg}")
+
+        # ── Record in DB ───────────────────────────────────────────────────────
+        row = EtsyListing(
+            task_id=task_id,
+            printify_product_id=printify_product_id,
+            printify_shop_id=printify_shop_id,
+            listing_draft_id=listing_draft_id,
+            status=status,
+            publish_response_json=_json.dumps(result),
+            title=title,
+        )
+        db.add(row)
+        db.commit()
+        row_id = row.id
+    finally:
+        db.close()
+
+    if status == "published":
+        print(
+            f"[Etsy Agent] Published to Etsy via Printify — task={task_id} "
+            f"printify_product_id={printify_product_id} row_id={row_id}"
+        )
+        publish_event(
+            event_type="etsy.listing_created",
+            source_agent="etsy_agent",
+            payload={
+                "task_id": task_id,
+                "printify_product_id": printify_product_id,
+                "printify_shop_id": printify_shop_id,
+                "listing_draft_id": listing_draft_id,
+                "title": title,
+                "etsy_listing_row_id": row_id,
+            },
+            task_id=task_id,
+        )
+    else:
+        publish_event(
+            event_type="etsy.listing_failed",
+            source_agent="etsy_agent",
+            payload={
+                "task_id": task_id,
+                "printify_product_id": printify_product_id,
+                "error": error_msg,
+            },
+            task_id=task_id,
+        )

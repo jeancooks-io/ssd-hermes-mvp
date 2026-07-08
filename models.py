@@ -189,3 +189,27 @@ class PrintifyProduct(Base):
     status = Column(String, nullable=False, default="draft")    # draft | published | failed
     raw_response_json = Column(Text, nullable=True)             # full API response for audit
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class EtsyListing(Base):
+    """
+    Records Etsy listings created via Printify's publish endpoint.
+    One row per successful publish call.
+
+    Note: the Etsy listing_id is not returned directly by Printify's publish
+    endpoint (Printify returns a success status, not the Etsy listing id).
+    The etsy_listing_id column is populated if/when Etsy provides it.
+    """
+    __tablename__ = "etsy_listings"
+
+    id = Column(Integer, primary_key=True)
+    task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True)
+    printify_product_id = Column(String, nullable=False)
+    printify_shop_id = Column(String, nullable=False)
+    listing_draft_id = Column(Integer, nullable=True)
+    etsy_listing_id = Column(String, nullable=True)     # populated after Etsy confirms
+    status = Column(String, nullable=False, default="publish_requested")
+    # publish_requested | published | failed
+    publish_response_json = Column(Text, nullable=True)  # full Printify publish response
+    title = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())

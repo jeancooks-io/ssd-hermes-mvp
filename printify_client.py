@@ -250,3 +250,40 @@ def create_product(
     result = _post(f"/shops/{shop_id}/products.json", body)
     logger.debug("[printify] product created, id=%s", result.get("id"))
     return result
+
+
+def publish_product(shop_id: str, product_id: str) -> dict:
+    """
+    Publish a Printify product draft to all connected sales channels
+    (e.g. the connected Etsy store).
+
+    POST /v1/shops/{shop_id}/products/{product_id}/publish.json
+
+    Payload tells Printify to push title, description, images, and variants
+    to the connected channel with the current product data.
+
+    Returns the API response dict.
+    Raises PrintifyAPIError on non-2xx.
+
+    Scope note:
+    - This call publishes to Printify-connected sales channels only.
+    - It does NOT trigger Etsy order fulfillment.
+    - Etsy order fulfillment via Printify happens separately when a sale occurs.
+    """
+    body = {
+        "title": True,
+        "description": True,
+        "images": True,
+        "variants": True,
+        "tags": True,
+    }
+    result = _post(
+        f"/shops/{shop_id}/products/{product_id}/publish.json",
+        body,
+    )
+    logger.debug(
+        "[printify] published product %s to sales channels in shop %s",
+        product_id,
+        shop_id,
+    )
+    return result
