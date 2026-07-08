@@ -27,6 +27,7 @@ What this does (in order):
 No code is modified.  Any failure stops immediately with diagnosis.
 """
 
+import argparse
 import json
 import os
 import sys
@@ -37,6 +38,24 @@ from pathlib import Path
 # ─── STEP 0: bootstrap .env before any project imports ───────────────────────
 from dotenv import load_dotenv
 load_dotenv(override=True)
+
+# ─── ARGS ─────────────────────────────────────────────────────────────────────
+_parser = argparse.ArgumentParser(description="Hermes live end-to-end smoke test")
+_parser.add_argument(
+    "--seed-demand",
+    action="store_true",
+    default=False,
+    help=(
+        "Skip live demand validation and inject a pre-approved demand.validated event. "
+        "All downstream stages (design, asset, listing, Printify) remain real. "
+        "Use this when you want a reliable full-flow run without risking a real demand rejection."
+    ),
+)
+_args = _parser.parse_args()
+SEED_DEMAND = _args.seed_demand
+if SEED_DEMAND:
+    print("  [mode] --seed-demand: demand validation will be seeded (bypassed)")
+    print("  [mode]   All downstream stages remain real.")
 
 # ─── PREFLIGHT ────────────────────────────────────────────────────────────────
 print("=" * 60)
@@ -226,10 +245,13 @@ check("2. pipeline.start emitted with product_type=stickers",
       f"product_type={ps_payload.get('product_type')}")
 
 
-# ─── STAGE 2: Research ───────────────────────────────────────────────────────
+# ─── STAGE 2: Research + Demand ─────────────────────────────────────────────
 print()
 print("=" * 60)
-print("STAGE 2: Research (live API call)")
+if SEED_DEMAND:
+    print("STAGE 2: Research (live API call) + Seeded demand.validated")
+else:
+    print("STAGE 2: Research (live API call) + live demand validation")
 print("=" * 60)
 
 run_orch("pipeline.start → research.completed")
@@ -250,6 +272,47 @@ print(f"    audience    : {rc_payload.get('audience', '')[:80]}")
 print(f"    top_keywords: {rc_payload.get('top_keywords', [])[:5]}")
 print(f"    recommended : {rc_payload.get('recommended_option', {}).get('name', '')}")
 
+# ── Demand validation: real or seeded ─────────────────────────────────────────
+if SEED_DEMAND:
+    # Inject a demand.validated event directly, bypassing live demand probes.
+    # The research payload is passed through exactly as the real demand agent would do.
+    # Downstream stages (design, asset, listing, Printify) are completely real.
+    _seeded_demand_payload = {
+        "outcome": "approved_for_design",
+        "rationale": "[SEEDED] bypassed for supervised full-flow test",
+        "opportunity_score": 7,
+        "competition_score": 5,
+        "confidence_score": 8,
+        "trend": "stable",
+        "has_real_signals": False,
+        "rank_proxy_label": "seeded",
+        "rank_proxy_value": 0,
+        "research_payload": rc_payload,
+        "product_type": PRODUCT_TYPE,
+    }
+    publish_event(
+        event_type="demand.validated",
+        source_agent="live_e2e_test_seed",
+        payload=_seeded_demand_payload,
+        task_id=task_id,
+    )
+    print(f"  [seed] Injected demand.validated for task {task_id} (demand gate bypassed)")
+else:
+    # Live path: orchestrator processes research.completed → demand agent runs
+    run_orch("research.completed → demand.validated (or demand.rejected)")
+    # If demand was rejected, fail fast with a clear message
+    dv_payload = latest_event_payload("demand.validated")
+    dr_payload = latest_event_payload("demand.rejected")
+    if not dv_payload and dr_payload:
+        outcome = dr_payload.get("outcome", "rejected")
+        rationale = dr_payload.get("rationale", "")
+        print(f"  ⚠ Demand rejected (outcome={outcome})")
+        print(f"  Rationale: {rationale}")
+        print(f"  Tip: run with --seed-demand to bypass this gate for full-flow testing.")
+    check("demand.validated (not rejected)",
+          bool(dv_payload),
+          f"outcome={dv_payload.get('outcome', '?') if dv_payload else dr_payload.get('outcome', 'rejected')}")
+
 
 # ─── STAGE 3: Design ─────────────────────────────────────────────────────────
 print()
@@ -257,7 +320,7 @@ print("=" * 60)
 print("STAGE 3: Design (live API call)")
 print("=" * 60)
 
-run_orch("research.completed → design.completed + awaiting_design_approval")
+run_orch("demand.validated → design.completed + awaiting_design_approval")
 
 # check 4
 dc_payload = latest_event_payload("design.completed")
