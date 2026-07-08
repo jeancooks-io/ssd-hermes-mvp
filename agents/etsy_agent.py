@@ -226,12 +226,35 @@ def handle_etsy_publish(event):
             error_msg = str(exc)
             print(f"[Etsy Agent] Printify publish failed for task {task_id}: {error_msg}")
 
+        # ── Best-effort: resolve the REAL Etsy listing id right after publish ──
+        # Printify's publish response does not contain the Etsy listing id, but
+        # once the listing lands on Etsy, Printify records it on the product's
+        # `external` field. Try to fetch it now (reusing Printify creds — no Etsy
+        # auth). It may not be populated yet; if so it stays NULL and the live
+        # poller's backfill sweep (etsy_mapping.backfill_etsy_listing_ids) picks
+        # it up on a later cycle. Never let this optional step fail the publish.
+        etsy_listing_id = None
+        if status == "published":
+            try:
+                from etsy_mapping import resolve_etsy_listing_id
+                etsy_listing_id = resolve_etsy_listing_id(
+                    printify_shop_id, printify_product_id
+                )
+                if etsy_listing_id:
+                    print(
+                        f"[Etsy Agent] resolved real Etsy listing id "
+                        f"{etsy_listing_id} for printify_product_id={printify_product_id}"
+                    )
+            except Exception as exc:  # noqa: BLE001 — resolution is best-effort only
+                print(f"[Etsy Agent] listing-id resolution skipped for task {task_id}: {exc}")
+
         # ── Record in DB ───────────────────────────────────────────────────────
         row = EtsyListing(
             task_id=task_id,
             printify_product_id=printify_product_id,
             printify_shop_id=printify_shop_id,
             listing_draft_id=listing_draft_id,
+            etsy_listing_id=etsy_listing_id,
             status=status,
             publish_response_json=_json.dumps(result),
             title=title,

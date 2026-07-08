@@ -43,3 +43,23 @@ PRINTIFY_API_KEY = os.getenv("PRINTIFY_API_KEY")
 # Leave unset initially — the client will call /shops.json and auto-select
 # the single connected store. Only set this if you ever have multiple stores.
 PRINTIFY_SHOP_ID = os.getenv("PRINTIFY_SHOP_ID")
+
+# ── Etsy Open API v3 (live receipt polling) ──────────────────────────────────
+# These are ONLY needed by the live receipt poller (etsy_receipt_poller.py).
+# The seeded/dry-run path and Printify publishing do NOT require them, so an
+# install with no Etsy credentials still works exactly as before.
+#
+# Hermes does NOT implement Etsy's OAuth authorization/refresh flow — it reads
+# an already-obtained OAuth2 access token from the environment. Obtain these
+# once on the VPS (Etsy developer app + OAuth consent) and export them:
+#   ETSY_API_KEY       — your Etsy app keystring (sent as the x-api-key header)
+#   ETSY_ACCESS_TOKEN  — a valid OAuth2 bearer token with transactions_r scope
+#   ETSY_SHOP_ID       — numeric shop id of the connected Etsy shop
+ETSY_API_KEY = os.getenv("ETSY_API_KEY")
+ETSY_ACCESS_TOKEN = os.getenv("ETSY_ACCESS_TOKEN")
+ETSY_SHOP_ID = os.getenv("ETSY_SHOP_ID")
+
+# Seconds between live receipt polls. Matches the lightweight loop cadence of
+# the rest of Hermes (orchestrator sleeps 2s; the poller does real network I/O
+# so it defaults to a calmer interval, overridable via env).
+ETSY_POLL_INTERVAL_SECONDS = int(os.getenv("ETSY_POLL_INTERVAL_SECONDS", "60"))
