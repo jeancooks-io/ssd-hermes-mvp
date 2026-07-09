@@ -45,6 +45,37 @@ class TelegramApproval(Base):
     decided_at = Column(String, nullable=False)      # ISO timestamp string
 
 
+class NicheFailure(Base):
+    """History of niches that previously failed niche discovery.
+
+    Written when niche discovery rejects candidates (e.g. no candidate cleared
+    any threshold tier). Read back on later runs to skip re-researching the same
+    niche within NICHE_FAILURE_COOLDOWN_DAYS.
+
+    niche_key is the canonical, normalized form of the candidate text (see
+    niche_utils.normalize_niche_key) so near-duplicates that differ only in
+    case/punctuation/spacing collapse to the same key.
+
+    The unique constraint keeps history idempotent: the same
+    (product_type, niche_key, failure_reason) is recorded once. Duplicate
+    inserts raise IntegrityError, which the write path catches and skips.
+    """
+    __tablename__ = "niche_failures"
+    __table_args__ = (
+        UniqueConstraint(
+            "product_type", "niche_key", "failure_reason",
+            name="uq_niche_failures_type_key_reason",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True)
+    product_type = Column(String, nullable=False)
+    niche_key = Column(String, nullable=False)
+    failure_reason = Column(String, nullable=False)
+    failure_score = Column(Float, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
 class Setting(Base):
     __tablename__ = "settings"
 

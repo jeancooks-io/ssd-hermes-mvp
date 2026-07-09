@@ -63,3 +63,10 @@ ETSY_SHOP_ID = os.getenv("ETSY_SHOP_ID")
 # the rest of Hermes (orchestrator sleeps 2s; the poller does real network I/O
 # so it defaults to a calmer interval, overridable via env).
 ETSY_POLL_INTERVAL_SECONDS = int(os.getenv("ETSY_POLL_INTERVAL_SECONDS", "60"))
+
+# ── Niche failure cooldown ────────────────────────────────────────────────────
+# How many days a previously-failed niche stays on cooldown before niche
+# discovery is allowed to research it again. Single source of truth: all cooldown
+# filtering reads this value (no hardcoded 90 elsewhere). Override via env var
+# NICHE_FAILURE_COOLDOWN_DAYS.
+NICHE_FAILURE_COOLDOWN_DAYS = int(os.getenv("NICHE_FAILURE_COOLDOWN_DAYS", "90"))
