@@ -1,5 +1,7 @@
 # Hermes MVP: Automated Print-on-Demand Pipeline
 
+[![tests](https://github.com/jeancooks-io/ssd-hermes-mvp/actions/workflows/tests.yml/badge.svg)](https://github.com/jeancooks-io/ssd-hermes-mvp/actions/workflows/tests.yml)
+
 Hermes is an event-driven pipeline for running a print-on-demand t-shirt shop with a human in the loop. It finds a product niche, checks whether there is real demand, writes and generates a design, lists the product on Etsy through Printify, and sends paid Etsy orders to Printify for fulfillment. Every decision that matters is sent to Telegram, where a person approves or rejects it before the pipeline continues.
 
 ## How it works

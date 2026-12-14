@@ -22,6 +22,8 @@ from listing_utils import get_latest_listing_draft_for_task
 load_dotenv()
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+if not BOT_TOKEN or not os.getenv("AUTHORIZED_CHAT_ID"):
+    raise SystemExit("TELEGRAM_BOT_TOKEN and AUTHORIZED_CHAT_ID must be set in .env (see .env.example)")
 AUTHORIZED_CHAT_ID = int(os.getenv("AUTHORIZED_CHAT_ID"))
 
 HELP_TEXT = (
