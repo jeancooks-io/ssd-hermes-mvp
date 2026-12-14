@@ -36,7 +36,7 @@ Each arrow is an event on the bus. The orchestrator (`orchestrator.py`) picks up
 As built, Hermes launches new products for a new print-on-demand shop, starting from niche discovery. Because each stage is its own agent connected by events, it adapts easily:
 
 - **Existing Etsy stores:** skip niche discovery and start from a known product or query (already supported through the manual `pipeline.start` path). The listing, publishing and fulfillment agents run unchanged.
-- **Direct storefronts** (for example Shopify or a custom site): swap the Etsy listing agent and receipt poller for that platform's API. The orchestrator, approval gates and Printify fulfillment stay the same.
+- **Your own e-commerce website** (outside Etsy, such as a Shopify or custom storefront): swap the Etsy listing agent and receipt poller for that platform's API. The orchestrator, approval gates and Printify fulfillment stay the same.
 
 ## Tech stack
 
