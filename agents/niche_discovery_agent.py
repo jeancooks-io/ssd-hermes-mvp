@@ -39,7 +39,14 @@ import requests
 from dotenv import load_dotenv
 
 from bus import publish_event
+from config import NICHE_FAILURE_COOLDOWN_DAYS
 from db import SessionLocal
+from niche_utils import (
+    normalize_niche_key,
+    record_niche_failure,
+    get_blocked_niche_keys,
+    cooldown_days_remaining,
+)
 from services.marketplace_signals import capture_marketplace_signals, build_evidence_summary
 from agents.demand_agent import (
     _call_synthesis_scorer,
@@ -330,6 +337,81 @@ def _persist_candidates(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Failure-history cooldown (read + write)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _filter_by_failure_history(candidates: list, product_type: str) -> tuple:
+    """Drop candidates whose niche_key failed within the cooldown window.
+
+    Normalizes every candidate to its niche_key, queries niche_failures for
+    matching rows for this product_type inside NICHE_FAILURE_COOLDOWN_DAYS, and
+    removes the blocked candidates before scoring. Never crashes the pipeline on
+    a history-read error — on failure it returns the candidates unfiltered.
+
+    Returns (kept_candidates, all_blocked) where all_blocked is True only when
+    there were candidates and every one of them was blocked.
+    """
+    if not candidates:
+        return candidates, False
+
+    try:
+        db = SessionLocal()
+        try:
+            keys = [normalize_niche_key(c.get("query", "")) for c in candidates]
+            blocked = get_blocked_niche_keys(
+                db, product_type, keys, NICHE_FAILURE_COOLDOWN_DAYS
+            )
+        finally:
+            db.close()
+    except Exception as exc:
+        print(f"[NicheDiscovery] Failure-history filter skipped (read error: {exc})")
+        return candidates, False
+
+    if not blocked:
+        return candidates, False
+
+    kept = []
+    for c in candidates:
+        key = normalize_niche_key(c.get("query", ""))
+        row = blocked.get(key)
+        if row is not None:
+            remaining = cooldown_days_remaining(row, NICHE_FAILURE_COOLDOWN_DAYS)
+            print(
+                f"[NicheDiscovery] Candidate blocked by failure history: "
+                f"niche_key={key!r} failure_reason={row.failure_reason!r} — "
+                f"within {NICHE_FAILURE_COOLDOWN_DAYS}-day cooldown window "
+                f"({remaining} days remaining)"
+            )
+        else:
+            kept.append(c)
+
+    return kept, len(kept) == 0
+
+
+def _record_candidate_failures(db, product_type: str, scored_candidates: list) -> None:
+    """Record a niche_failures row per scored candidate on the no-viable path.
+
+    Idempotent: a duplicate (product_type, niche_key, failure_reason) is caught
+    inside record_niche_failure and skipped without crashing.
+    """
+    for candidate in scored_candidates:
+        niche_key = normalize_niche_key(candidate.get("query", ""))
+        failure_score = candidate.get("opportunity_score")
+        inserted = record_niche_failure(
+            db=db,
+            product_type=product_type,
+            niche_key=niche_key,
+            failure_reason="no_viable_niche_found",
+            failure_score=failure_score,
+        )
+        if inserted:
+            print(
+                f"[NicheDiscovery] Recorded niche failure: niche_key={niche_key!r} "
+                f"failure_reason='no_viable_niche_found' failure_score={failure_score}"
+            )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Main entry point
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -390,6 +472,38 @@ def handle_niche_discovery(event) -> None:
         return
 
     print(f"[NicheDiscovery] Generated {len(raw_candidates)} candidates")
+
+    # ── Step 1b: filter out niches on failure-history cooldown ────────────────
+    raw_candidates, all_blocked = _filter_by_failure_history(raw_candidates, product_type)
+    if all_blocked:
+        print(
+            "[NicheDiscovery] all candidates blocked by failure history within "
+            f"cooldown window ({NICHE_FAILURE_COOLDOWN_DAYS} days). Stopping cleanly."
+        )
+        publish_event(
+            event_type="niche.rejected",
+            source_agent="niche_discovery_agent",
+            payload={
+                "task_id":          task_id,
+                "product_type":     product_type,
+                "reason":           "no_viable_niche_found",
+                "blocked_by_failure_history": True,
+                "cooldown_days":    NICHE_FAILURE_COOLDOWN_DAYS,
+                "attempt_results":  [],
+                "thresholds_tried": [
+                    NICHE_BASE_OPP_THRESHOLD,
+                    NICHE_BASE_OPP_THRESHOLD - NICHE_ATTEMPT2_OFFSET,
+                    NICHE_BASE_OPP_THRESHOLD - NICHE_ATTEMPT3_OFFSET,
+                ],
+                "all_scored_candidates": [],
+            },
+            task_id=task_id,
+        )
+        return
+    print(
+        f"[NicheDiscovery] {len(raw_candidates)} candidates remain after "
+        f"failure-history cooldown filter"
+    )
 
     # ── Step 2: sort + trim to NICHE_MAX_TO_SCORE ────────────────────────────
     sorted_candidates = sorted(
@@ -455,6 +569,14 @@ def handle_niche_discovery(event) -> None:
             captured_at=captured_at,
         )
         db.commit()
+
+        # Record failure history when no candidate cleared any threshold tier so
+        # future runs can skip these niches during the cooldown window. Committed
+        # separately so an IntegrityError rollback on a duplicate cannot undo the
+        # demand-signal rows persisted above.
+        if selected is None:
+            _record_candidate_failures(db, product_type, scored_candidates)
+            db.commit()
     finally:
         db.close()
 
