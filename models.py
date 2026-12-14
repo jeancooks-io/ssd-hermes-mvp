@@ -12,6 +12,24 @@ class Task(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
+class Store(Base):
+    """A storefront Hermes can sell through.
+
+    Every store is connected to Printify, which handles publishing and
+    printing. ``printify_shop_id`` decides where new products are created and
+    published; ``etsy_shop_id`` (Etsy stores only) lets the receipt poller pick
+    up that shop's paid orders.
+    """
+    __tablename__ = "stores"
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String, unique=True, nullable=False)
+    platform = Column(String, nullable=False)            # etsy | shopify | woocommerce | custom
+    printify_shop_id = Column(String, nullable=False)
+    etsy_shop_id = Column(String, nullable=True)
+    active = Column(Integer, nullable=False, default=1)  # 0/1
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
 class Event(Base):
     __tablename__ = "events"
 

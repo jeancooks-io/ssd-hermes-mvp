@@ -38,8 +38,8 @@ HELP_TEXT = (
     "/reject_niche <task_id>\n"
     "/skip_niche <task_id>\n"
     "/approve_design <task_id>\n"
-    "/reject_design <task_id>\n"
-    "/revise_design <task_id>\n"
+    "/reject_design <task_id> <reason>\n"
+    "/revise_design <task_id> <reason>\n"
     "/pipeline <product_type> <query> - start a pipeline"
 )
 
@@ -147,9 +147,10 @@ async def revise_design(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     task_id = _parse_task_id(context.args)
     if task_id is None:
-        await update.message.reply_text("Usage: /revise_design <task_id>")
+        await update.message.reply_text("Usage: /revise_design <task_id> <reason>")
         return
-    await update.message.reply_text(act_on_design(task_id, "revision"))
+    reason = " ".join(context.args[1:])
+    await update.message.reply_text(act_on_design(task_id, "revision", reason=reason))
 
 
 _CALLBACK_ACTIONS = {
@@ -196,6 +197,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
     await query.message.reply_text(result)
+    if entity == "design" and decision in ("rejected", "revision"):
+        await query.message.reply_text(
+            f"Tip: send /{action} {task_id} <reason> next time so the design agent knows what to change."
+        )
 
 async def pipeline(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != AUTHORIZED_CHAT_ID:
@@ -320,9 +325,10 @@ async def reject_design(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     task_id = _parse_task_id(context.args)
     if task_id is None:
-        await update.message.reply_text("Usage: /reject_design <task_id>")
+        await update.message.reply_text("Usage: /reject_design <task_id> <reason>")
         return
-    await update.message.reply_text(act_on_design(task_id, "rejected"))
+    reason = " ".join(context.args[1:])
+    await update.message.reply_text(act_on_design(task_id, "rejected", reason=reason))
 
 
 async def review_listing(update: Update, context: ContextTypes.DEFAULT_TYPE):

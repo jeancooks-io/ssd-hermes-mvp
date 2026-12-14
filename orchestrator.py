@@ -1,4 +1,5 @@
 import json
+import os
 import time
 from bus import get_pending_events, mark_event_done, publish_event
 from agents.research_agent import handle_research
@@ -39,6 +40,36 @@ def _latest_event_payload(task_id, event_type):
         return json.loads(evt.payload) if isinstance(evt.payload, str) else evt.payload
     finally:
         db.close()
+
+
+# How many times a design may be rejected and redone before the run stops.
+DESIGN_MAX_ATTEMPTS = int(os.getenv("DESIGN_MAX_ATTEMPTS", "3"))
+
+
+class _SyntheticEvent:
+    """Minimal event-like wrapper so agents receive data in the shape they expect."""
+
+    def __init__(self, task_id, payload):
+        self.task_id = task_id
+        self.payload = json.dumps(payload) if isinstance(payload, dict) else payload
+
+
+def _count_events(task_id, event_type):
+    db = SessionLocal()
+    try:
+        return (
+            db.query(EventModel)
+            .filter(EventModel.task_id == task_id, EventModel.event_type == event_type)
+            .count()
+        )
+    finally:
+        db.close()
+
+
+def _research_brief_for_task(task_id):
+    """The research brief the design agent originally worked from."""
+    brief = _latest_event_payload(task_id, "demand.validated").get("research_payload")
+    return brief or _latest_event_payload(task_id, "research.completed")
 
 
 def process_pending_events():
@@ -124,13 +155,8 @@ def process_pending_events():
                     # Fallback: recover from the stored research.completed event
                     research_payload = _latest_event_payload(event.task_id, "research.completed")
 
-                # Build a synthetic event wrapper with the research payload so
-                # handle_design() receives data in the format it expects.
-                class _SyntheticEvent:
-                    def __init__(self, task_id, payload):
-                        self.task_id = task_id
-                        self.payload = json.dumps(payload) if isinstance(payload, dict) else payload
-
+                # Wrap the research payload so handle_design() receives data
+                # in the format it expects.
                 synthetic_event = _SyntheticEvent(event.task_id, research_payload)
                 handle_design(synthetic_event)
                 mark_event_done(event.id)
@@ -415,8 +441,38 @@ def process_pending_events():
                 mark_event_done(event.id)
 
             elif event.event_type == "design.rejected":
-                print(f"[Orchestrator] Design rejected for task {event.task_id}")
-                update_task_status(event.task_id, "design_rejected")
+                # Human in the loop: a rejected design goes back to the design
+                # agent with the reviewer's reason, up to DESIGN_MAX_ATTEMPTS.
+                rej = json.loads(event.payload) if isinstance(event.payload, str) else (event.payload or {})
+                reason = rej.get("reason") or "No reason given"
+                rejections = _count_events(event.task_id, "design.rejected")
+                print(
+                    f"[Orchestrator] Design rejected for task {event.task_id} "
+                    f"(rejection {rejections} of {DESIGN_MAX_ATTEMPTS}). Reason: {reason}"
+                )
+
+                if rejections >= DESIGN_MAX_ATTEMPTS:
+                    print(f"[Orchestrator] Design limit reached for task {event.task_id} — stopping run")
+                    update_task_status(event.task_id, "design_rejected")
+                    mark_event_done(event.id)
+                    continue
+
+                brief = dict(_research_brief_for_task(event.task_id) or {})
+                if not brief:
+                    print(f"[Orchestrator] No research brief found for task {event.task_id} — cannot redesign")
+                    update_task_status(event.task_id, "design_rejected")
+                    mark_event_done(event.id)
+                    continue
+
+                previous = _latest_event_payload(event.task_id, "design.completed")
+                brief["revision_feedback"] = {
+                    "attempt": rejections + 1,
+                    "reason": reason,
+                    "previous_concept": previous.get("selected_concept"),
+                    "previous_prompt": previous.get("design_prompt"),
+                }
+                update_task_status(event.task_id, "running_design")
+                handle_design(_SyntheticEvent(event.task_id, brief))
                 mark_event_done(event.id)
 
 
