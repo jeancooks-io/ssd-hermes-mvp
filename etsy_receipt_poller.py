@@ -191,13 +191,31 @@ def poll_once(shop_id=None, run_backfill=True):
     return {"status": "ok", "processed": processed, "watermark": max_ts, "outcomes": outcomes}
 
 
+def poll_all_stores(run_backfill=True):
+    """Poll every registered active Etsy store; fall back to ETSY_SHOP_ID.
+
+    With no Etsy stores registered this behaves exactly like poll_once().
+    """
+    init_db()
+    from stores import etsy_shop_ids_to_poll
+
+    shop_ids = etsy_shop_ids_to_poll()
+    if not shop_ids:
+        return [poll_once(run_backfill=run_backfill)]
+    results = []
+    for i, sid in enumerate(shop_ids):
+        # The listing-id backfill covers all stores, so run it once per cycle.
+        results.append(poll_once(shop_id=sid, run_backfill=run_backfill and i == 0))
+    return results
+
+
 def run_poller(interval=None, run_backfill=True):
     """Long-lived loop mirroring orchestrator.run_orchestrator()."""
     interval = interval or ETSY_POLL_INTERVAL_SECONDS
     print(f"Etsy receipt poller started (interval={interval}s)...")
     while True:
         try:
-            poll_once(run_backfill=run_backfill)
+            poll_all_stores(run_backfill=run_backfill)
         except Exception as exc:  # noqa: BLE001 — never let one cycle kill the loop
             logger.error("[etsy_poller] unexpected error in poll cycle: %s", exc, exc_info=True)
         time.sleep(interval)
@@ -213,7 +231,7 @@ def main():
     logging.basicConfig(level=logging.INFO)
 
     if args.once:
-        poll_once(run_backfill=not args.no_backfill)
+        poll_all_stores(run_backfill=not args.no_backfill)
     else:
         run_poller(interval=args.interval, run_backfill=not args.no_backfill)
 

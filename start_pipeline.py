@@ -1,27 +1,39 @@
-import json
+"""Start a new Hermes run from the command line.
+
+    python start_pipeline.py                      # default store, niche discovery
+    python start_pipeline.py --store 1            # one registered store
+    python start_pipeline.py --store 1 --store 3  # one run per store
+    python start_pipeline.py --query "retro cat"  # skip niche discovery
+"""
+
+import argparse
+
 from db import SessionLocal
-from models import Task
-from bus import publish_event
+from init_db import init_db
+from stores import start_run, start_runs
 
-db = SessionLocal()
 
-task = Task(
-    task_type="product_pipeline",
-    status="pending",
-    payload=json.dumps({"product_type": "t-shirt"})   # no query — niche discovery fires
-)
+def main():
+    ap = argparse.ArgumentParser(description="Start a new Hermes product run.")
+    ap.add_argument("--store", type=int, action="append", dest="stores",
+                    help="Registered store id. Repeat to start one run per store.")
+    ap.add_argument("--product-type", default="t-shirt")
+    ap.add_argument("--query", default=None,
+                    help="Product idea to research directly (skips niche discovery).")
+    args = ap.parse_args()
 
-db.add(task)
-db.commit()
-db.refresh(task)
+    init_db()
+    db = SessionLocal()
+    try:
+        if args.stores:
+            tasks = start_runs(db, args.stores, product_type=args.product_type, query=args.query)
+        else:
+            tasks = [start_run(db, product_type=args.product_type, query=args.query)]
+        for t in tasks:
+            print(f"Started pipeline with task ID: {t.id}")
+    finally:
+        db.close()
 
-publish_event(
-    event_type="pipeline.start",
-    source_agent="user",
-    payload={"product_type": "t-shirt"},   # no query — triggers auto niche discovery
-    task_id=task.id
-)
 
-print(f"Started pipeline with task ID: {task.id}")
-
-db.close()
+if __name__ == "__main__":
+    main()

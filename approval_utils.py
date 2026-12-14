@@ -126,3 +126,20 @@ def reject_task(task_id, approval_type="design"):
     db.commit()
     db.close()
     return True
+
+def has_pending_approval(task_id, approval_type="design"):
+    """True if the task has an approval of this type still waiting for a decision."""
+    db = SessionLocal()
+    try:
+        return (
+            db.query(Approval)
+            .filter(
+                Approval.task_id == task_id,
+                Approval.approval_type == approval_type,
+                Approval.status == "pending",
+            )
+            .first()
+            is not None
+        )
+    finally:
+        db.close()

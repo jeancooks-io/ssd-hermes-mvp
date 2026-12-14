@@ -75,6 +75,7 @@ def handle_design(event):
     top_keywords = payload["top_keywords"]
     design_options = payload["design_options"]
     recommended_option = payload["recommended_option"]
+    revision_feedback = payload.get("revision_feedback")
 
     prompt = f"""
 You are a design planning agent for a print-on-demand Etsy business.
@@ -119,6 +120,16 @@ Rules:
 5. The design_prompt must describe the graphic asset itself, not a product mockup.
 6. The negative_prompt must explicitly exclude shirt mockups, people, backgrounds, and watermarks.
 7. Before returning, verify that all required fields are present and correctly typed.
+"""
+
+    if revision_feedback:
+        prompt += f"""
+Revision request (attempt {revision_feedback.get("attempt")}):
+The human reviewer rejected the previous design.
+- Previous concept: {revision_feedback.get("previous_concept") or "unknown"}
+- Previous design prompt: {revision_feedback.get("previous_prompt") or "unknown"}
+- Reviewer's reason: {revision_feedback.get("reason")}
+Create a new design brief that directly addresses the reviewer's reason. Do not repeat the rejected concept.
 """
 
     response = requests.post(

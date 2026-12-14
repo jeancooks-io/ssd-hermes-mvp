@@ -26,6 +26,7 @@ from bus import publish_event
 from db import SessionLocal
 from listing_utils import get_latest_listing_draft_for_task
 from models import Asset, PrintifyProduct
+from stores import StoreError, printify_shop_id_for_task
 from printify_client import (
     PrintifyAPIError,
     PrintifyConfigError,
@@ -263,7 +264,9 @@ def handle_printify(event):
         )
 
         # ── 3. Resolve shop + blueprint + provider ─────────────────────────────
-        shop_id = get_shop_id()
+        # A run tied to a store publishes to that store's Printify shop;
+        # otherwise fall back to the default single-store setup.
+        shop_id = printify_shop_id_for_task(task_id) or get_shop_id()
         blueprint_id = DEFAULT_BLUEPRINT_ID
         provider_id = DEFAULT_PROVIDER_ID
 

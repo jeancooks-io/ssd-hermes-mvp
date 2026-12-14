@@ -19,6 +19,7 @@ from approval_utils import (
     reject_task,
     record_approval,
     get_latest_decision,
+    has_pending_approval,
 )
 from bus import publish_event
 from event_utils import get_latest_event_payload
@@ -82,16 +83,24 @@ def act_on_niche(task_id, decision):
     )
 
 
-def act_on_design(task_id, decision):
-    """decision: approved | rejected | revision. Returns confirmation text."""
+def act_on_design(task_id, decision, reason=None):
+    """decision: approved | rejected | revision. Returns confirmation text.
+
+    A rejected design goes back to the design agent with the reviewer's
+    reason, so each new version gets its own approval round. Decisions only
+    apply while a design is waiting for review, which keeps repeat clicks
+    harmless.
+    """
     assert decision in VALID_DESIGN
     task = get_task(task_id)
     if not task:
         return f"Task {task_id} not found."
 
-    existing = get_latest_decision(task_id, "design")
-    if existing:
-        return f"Design for task {task_id} already {existing}. No action taken."
+    if not has_pending_approval(task_id, "design"):
+        existing = get_latest_decision(task_id, "design")
+        if existing:
+            return f"Design for task {task_id} already {existing}. No action taken."
+        return f"No pending design approval found for task {task_id}."
 
     niche = _niche_name(task_id)
 
@@ -121,7 +130,10 @@ def act_on_design(task_id, decision):
             "Status: ready for Printify."
         )
 
-    # rejected or revision — both operationally reject the design.
+    # rejected or revision — the design goes back to the design agent with
+    # the reviewer's reason. The reason is stored on the design.rejected
+    # event, which is the audit record for this decision.
+    reason = (reason or "").strip() or "No reason given"
     if not reject_task(task_id, "design"):
         return f"No pending design approval found for task {task_id}."
     record_approval(task_id, "design", decision)
@@ -129,16 +141,16 @@ def act_on_design(task_id, decision):
     publish_event(
         event_type="design.rejected",
         source_agent="telegram",
-        payload={"task_id": task_id, "approval_type": "design"},
+        payload={
+            "task_id": task_id,
+            "approval_type": "design",
+            "decision": decision,
+            "reason": reason,
+        },
         task_id=task_id,
     )
-    if decision == "revision":
-        return (
-            f"Revision Requested\n\nTask: {task_id}\nNiche: {niche}\n"
-            "Current behavior: no revision loop exists yet, treated "
-            "operationally as rejection."
-        )
+    title = "Revision Requested" if decision == "revision" else "Design Rejected"
     return (
-        f"Design Rejected\n\nTask: {task_id}\nNiche: {niche}\n"
-        "Status: workflow stopped."
+        f"{title}\n\nTask: {task_id}\nNiche: {niche}\nReason: {reason}\n"
+        "Status: sent back to the design agent for a new version."
     )
