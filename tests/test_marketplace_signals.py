@@ -753,7 +753,7 @@ def test_rank_proxy_is_real_property():
         ms = _ms_with(rank=70.0, label=label)
         assert ms.rank_proxy_is_real is True, label
     # Real: trends-derived label with avg interest above the floor → real
-    # (a Trends label additionally requires the interest floor; see Task 5).
+    # (a Trends label additionally requires the interest floor; see section 8c).
     ms = _ms_with(rank=70.0, trends=_ok_trends(avg=50.0),
                   label="google_trends_avg_interest_3m_50.0_rising")
     assert ms.rank_proxy_is_real is True
@@ -924,10 +924,10 @@ def test_etsy_index_label_unaffected_by_trends_floor():
     print("  ✓ test_etsy_index_label_unaffected_by_trends_floor")
 
 
-def test_task4_degraded_fallback_still_works():
+def test_degraded_fallback_still_works():
     ms = _ms_with(rank=15.0, label="etsy_index_no_results_weak_signal")
     assert ms.rank_proxy_is_real is False
-    print("  ✓ test_task4_degraded_fallback_still_works")
+    print("  ✓ test_degraded_fallback_still_works")
 
 
 def test_trends_floor_constant_is_configurable():
@@ -1179,7 +1179,7 @@ if __name__ == "__main__":
         test_trends_above_floor_treated_as_real,
         test_sonar_label_unaffected_by_trends_floor,
         test_etsy_index_label_unaffected_by_trends_floor,
-        test_task4_degraded_fallback_still_works,
+        test_degraded_fallback_still_works,
         test_trends_floor_constant_is_configurable,
         # 9. Evidence summary
         test_evidence_summary_includes_all_layers,

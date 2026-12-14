@@ -694,7 +694,7 @@ def handle_demand_validation(event) -> None:
 
 # ── Backward-compat alias (tests written against the original API) ──────────────────
 # The synthesis scorer was renamed from _call_demand_scorer when real-signal
-# injection was added in Task 2.  Patching the old name still works because
+# injection was added.  Patching the old name still works because
 # handle_demand_validation references _call_synthesis_scorer; patches on
 # this alias don't intercept the real call.  The alias exists only so that
 # tests which import the old name don't get an AttributeError on module load.

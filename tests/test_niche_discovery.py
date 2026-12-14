@@ -3,7 +3,6 @@
 Unit tests for agents/niche_discovery_agent.py  (~30 tests)
 
 All external calls (LLM, marketplace signals, DB, event bus) are mocked.
-
 """
 
 import json
