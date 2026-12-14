@@ -31,6 +31,13 @@ Each arrow is an event on the bus. The orchestrator (`orchestrator.py`) picks up
 - **Human approval:** the Telegram bot lets an operator approve or reject niches, designs and listings, using slash commands or inline buttons. Every decision is recorded and idempotent.
 - **Fulfillment:** `etsy_receipt_poller.py` watches for paid Etsy orders and creates the matching Printify order. Re-processing the same receipt never creates a duplicate order.
 
+## Adapting it
+
+As built, Hermes launches new products for a new print-on-demand shop, starting from niche discovery. Because each stage is its own agent connected by events, it adapts easily:
+
+- **Existing Etsy stores:** skip niche discovery and start from a known product or query (already supported through the manual `pipeline.start` path). The listing, publishing and fulfillment agents run unchanged.
+- **Direct storefronts** (for example Shopify or a custom site): swap the Etsy listing agent and receipt poller for that platform's API. The orchestrator, approval gates and Printify fulfillment stay the same.
+
 ## Tech stack
 
 Python, SQLAlchemy + SQLite, python-telegram-bot, Pillow, and REST integrations with OpenRouter (LLM), Printify and the Etsy Open API v3.
